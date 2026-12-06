@@ -1,0 +1,9 @@
+description = "Ask the analysis agent to fix the shape of the findings.md it just wrote, without redoing the work"
+
+prompt = """
+The findings file you wrote for this question has problems the run checks for:
+
+@{problems}
+
+Fix {{out}}/findings.md in place without redoing the research: where a problem names a command to measure a claim with, run that command, correct the claim to what it returns and cite it as measured, or move the claim under Open; move each claim with no path:line under Open or add the line it rests on, put each claim on its own line starting with "- ", and when the brief asked for a Judgement section, move each verdict, cause or recommendation out of Claims into it, and keep the parts the brief gave (title, Commit, Claims, Open, Judgement and Alternatives when the brief asked for them, and Coverage when it asked for that). Write nothing outside {{out}}/. Reply with the path and the number of claims.
+"""

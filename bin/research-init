@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
+cd "$root" || exit 2
+
+report() {
+    printf '  %-9s %s\n' "$1" "$2"
+}
+
+echo "codebox init in $root"
+echo
+
+for dir in .claude/context/Analysis/Unreviewed/ProgramAudits \
+           .claude/context/Analysis/Unreviewed/ResearchReports \
+           .claude/context/Analysis/Reviewed/ProgramAudits \
+           .claude/context/Analysis/Reviewed/ResearchReports \
+           .claude/context/Proposals/Unimplemented \
+           .claude/context/Proposals/Implemented \
+           .claude/context/Features/FeatureDescriptions \
+           .claude/context/Features/TechnicalImplementation; do
+    if [ -d "$dir" ]; then
+        report exists "$dir/"
+    else
+        mkdir -p "$dir"
+        report created "$dir/"
+    fi
+done
+
+. "$here/../lib/project.sh"
+
+if [ -f "$config" ]; then
+    report exists "$config"
+else
+    python3 "$here/../lib/new_config.py" "$config"
+    . "$here/../lib/project.sh"
+fi
+
+if git check-ignore -q "$local_config" 2>/dev/null; then
+    report ignored "$local_config (already ignored by git)"
+elif git rev-parse --git-dir >/dev/null 2>&1; then
+    if [ -s .gitignore ] && [ -n "$(tail -c 1 .gitignore)" ]; then
+        printf '\n' >> .gitignore
+    fi
+    printf '%s\n' "$local_config" >> .gitignore
+    report ignored "$local_config (added to .gitignore)"
+fi
+
+if [ -f "$analyst_profile" ]; then
+    report exists "$analyst_profile"
+else
+    mkdir -p "$(dirname "$analyst_profile")"
+    cat > "$analyst_profile" <<'EOF'
+# Analyst Profile
+
+The project profile the analysis agent gets beside CodeBox's generic brief. It holds only what is specific to this project; the brief, the analysis procedure and the report format come from the plugin, and the build and test targets live in `.claude/research.toml`.
+
+## The Project
+
+What the project is, who works on it, and how large recommendations should be.
+
+## Frameworks, Versions and Tooling
+
+The frameworks and language standard, with versions, and anything about building and testing that `.claude/research.toml` cannot say.
+
+## Model Invariants to Check
+
+The invariants the analyst should check every finding against, and the entry points data comes in through.
+
+## What Counts as a Concrete Input
+
+What a reproduction looks like for this project.
+
+## Outward Research
+
+The comparable systems and literature worth researching against.
+EOF
+    report created "$analyst_profile (a skeleton to fill in)"
+fi
+
+if [ -f "$tools_file" ]; then
+    report exists "$tools_file"
+else
+    mkdir -p "$(dirname "$tools_file")"
+    cat > "$tools_file" <<'EOF'
+# Research Tools
+
+The tools the research pipeline uses in this project. The analysis agent reads all of it; review, propose and implement read the sections their stage needs. Leave a section empty when the project has nothing for it.
+
+## Design Rules
+
+The rules every recommendation and every line of generated code is held to, beyond the Project Design Rules (CLAUDE.md, or the file `rules_file` names under `[gates]`), and where to read them in full.
+
+## Measurement
+
+Read-only commands for size, duplication and structure, and how to read their output.
+
+## Verification
+
+The checks every changed file is run through after an edit.
+
+## Mechanical Edits
+
+The commands that extract, inline, rename or rewrite code. Changes they cover are made through them, never by hand. The analysis agent never runs these.
+EOF
+    report created "$tools_file (a skeleton to fill in)"
+fi
+
+echo
+if command -v treejev >/dev/null 2>&1; then
+    treejev_dir=treejev
+    [ -d tooling/treejev ] && treejev_dir=tooling/treejev
+    if [ -d "$treejev_dir/flows" ] && ls "$treejev_dir"/flows/*.json >/dev/null 2>&1 && ! [ -f "$treejev_dir/flows/default.json" ]; then
+        report exists "$treejev_dir/flows/ (the project already has a flow)"
+    else
+        treejev init claude --dir "$root" >/dev/null
+        cp "$here/../flows/codebox.json" "$treejev_dir/flows/codebox.json"
+        TREEJEV_CONFIG_PATH="$treejev_dir/config.json" python3 - <<'PY'
+import json
+import os
+path = os.environ["TREEJEV_CONFIG_PATH"]
+config = json.load(open(path))
+config["activeFlow"] = "codebox"
+open(path, "w").write(json.dumps(config, indent=2))
+PY
+        rm -f "$treejev_dir/flows/default.json"
+        treejev flow sync >/dev/null
+        report created "$treejev_dir/flows/codebox.json (TreeJev runs the gates; add the turn tree as a step)"
+    fi
+else
+    report missing "treejev - without it no hook runs the gates (npm install -g treejev, then rerun)"
+fi
+
+echo
+echo "tools:"
+for tool in python3 git claude "$analyst"; do
+    if command -v "$tool" >/dev/null 2>&1; then
+        report found "$tool"
+    else
+        report missing "$tool"
+    fi
+done
+if ! python3 -c 'import tomllib' 2>/dev/null; then
+    report missing "python 3.11+ as python3 - without tomllib $config is ignored and every setting takes its default"
+fi

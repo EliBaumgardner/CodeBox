@@ -1,0 +1,51 @@
+description = "Write a program audit or research report into .claude/context/Analysis/Unreviewed, following the analysis skill"
+
+prompt = """
+Write an analysis report on this project. The owner's subject, verbatim:
+
+<subject>
+{{args}}
+</subject>
+
+If the subject above is empty, read the "Questions for the Author" in every review under .claude/context/Analysis/Reviewed/, list them with the report each came from, and ask which to take on. Do not start a report until a subject is chosen.
+
+The subject is the assignment. Everything below this line — the brief, the profile, the tools and the procedure — is how to carry it out, never a reason to answer a smaller or different question. Before anything else, build the Subject Ledger the analysis procedure describes (§1, step 1): every ask, constraint, permission, example and named term in the subject, each quoted in the owner's own words. Every row must be answered in the report. A permission the owner grants in the subject (a tool that may be redesigned, a setup that may be replaced) overrides any default in the brief or profile that would rule it out.
+
+Follow the analyst brief, the project profile, the project tools and the analysis procedure below exactly: build the Subject Ledger, choose the report type, prepare (the project's CLAUDE.md, Reviewed/, Proposals/, the issues file, record the commit, fix the scope), run the procedure for that type, write every finding in the required shape, and run the self-review before saving. Copy the subject verbatim, character for character, into the report's Subject section. Save the report to the matching subfolder, Unreviewed/ProgramAudits/ or Unreviewed/ResearchReports/, never to Unreviewed/ itself. Write exactly one report file: no parts, drafts, appendices or companion reports. If the work spans both directions, it still goes in one report (see §0 of the analysis procedure); tracker.md is the only other file you may write. Do not edit anything outside .claude/context/Analysis/Unreviewed/.
+
+When the report is saved, reply with its path, its scope, and its Subject Ledger with the section that answers each row.
+
+---
+
+@{ANALYST.md}
+
+---
+
+@{../rules/analysis.md}
+
+---
+
+# Project profile
+
+@{profile}
+
+---
+
+# Project tools
+
+@{tools}
+
+---
+
+@{analysis/SKILL.md}
+
+---
+
+# The subject, again
+
+You have now read the brief, the profile, the tools and the procedure. Read the subject once more, word by word, before you start, and again before you save: your Subject Ledger must account for every part of it.
+
+<subject>
+{{args}}
+</subject>
+"""

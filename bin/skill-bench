@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# CodeBox <-> TreeJev Modular Iterative Skill A/B Benchmark Runner
+# Works with any skill (research, review, refactor, proposal, custom) and any repository.
+#
+# Usage:
+#   skill-bench eval     --repo <repo> --reports <dir> [--skill-name <name>] [--suite <suite.jsonl>] [--out <dir>] [--control-prefix <p>] [--skill-prefix <p>] [--note <text>]
+#   skill-bench compare  --a <runA_dir> --b <runB_dir>
+#   skill-bench scaffold --skill <name> --out <suite.jsonl>
+#   skill-bench run      --repo <repo> --suite <suite.jsonl> --skill <SKILL.md> --out <reportsDir> [--skill-name <name>] [--control-prefix <p>] [--skill-prefix <p>] [--eval-out <dir>] [--agent agy|gemini] [--model <agy model>] [--clean] [--note <text>]
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CODEBOX_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+find_treejev() {
+  if [[ -n "${TREEJEV_BIN:-}" && -x "$TREEJEV_BIN" ]]; then
+    echo "$TREEJEV_BIN"
+    return 0
+  fi
+  if command -v treejev >/dev/null 2>&1; then
+    command -v treejev
+    return 0
+  fi
+  local sibling="$CODEBOX_ROOT/../TreeJev/bin/treejev"
+  if [[ -x "$sibling" ]]; then
+    echo "$sibling"
+    return 0
+  fi
+  echo "Error: treejev binary not found. Set TREEJEV_BIN or add TreeJev/bin to PATH." >&2
+  exit 1
+}
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+sub="${1:-help}"
+shift || true
+
+case "$sub" in
+  eval)
+    TREEJEV="$(find_treejev)"
+    REPO=""
+    REPORTS=""
+    SKILL_NAME=""
+    SUITE=""
+    OUT=""
+    NOTE=""
+    CONTROL_PREFIX="geminiControlResearch"
+    SKILL_PREFIX="geminiTestResearch"
+
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --repo) REPO="$2"; shift 2 ;;
+        --reports) REPORTS="$2"; shift 2 ;;
+        --skill-name) SKILL_NAME="$2"; shift 2 ;;
+        --suite) SUITE="$2"; shift 2 ;;
+        --out) OUT="$2"; shift 2 ;;
+        --note) NOTE="$2"; shift 2 ;;
+        --control-prefix) CONTROL_PREFIX="$2"; shift 2 ;;
+        --skill-prefix) SKILL_PREFIX="$2"; shift 2 ;;
+        *) echo "Unknown flag: $1" >&2; exit 2 ;;
+      esac
+    done
+
+    if [[ -z "$REPO" || -z "$REPORTS" ]]; then
+      echo "Usage: skill-bench eval --repo <repo> --reports <dir> [--skill-name <name>] [--suite <suite.jsonl>] [--out <dir>] [--note <text>]" >&2
+      exit 2
+    fi
+
+    ARGS=(bench skill-eval --repo "$REPO" --reports "$REPORTS" --control-prefix "$CONTROL_PREFIX" --skill-prefix "$SKILL_PREFIX")
+    [[ -n "$SKILL_NAME" ]] && ARGS+=(--skill-name "$SKILL_NAME")
+    [[ -n "$SUITE" ]] && ARGS+=(--suite "$SUITE")
+    [[ -n "$OUT" ]] && ARGS+=(--out "$OUT")
+    [[ -n "$NOTE" ]] && ARGS+=(--note "$NOTE")
+    exec "$TREEJEV" "${ARGS[@]}"
+    ;;
+
+  compare)
+    TREEJEV="$(find_treejev)"
+    exec "$TREEJEV" bench skill-compare "$@"
+    ;;
+
+  scaffold)
+    TREEJEV="$(find_treejev)"
+    exec "$TREEJEV" bench skill-scaffold "$@"
+    ;;
+
+  run)
+    TREEJEV="$(find_treejev)"
+    REPO=""
+    SUITE=""
+    SKILL_FILE=""
+    SKILL_NAME=""
+    REPORTS_DIR=""
+    EVAL_OUT=""
+    AGENT="agy"
+    AGY_MODEL="claude-opus-4-6-thinking"
+    CLEAN=0
+    NOTE=""
+    CONTROL_PREFIX="geminiControlResearch"
+    SKILL_PREFIX="geminiTestResearch"
+
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --repo) REPO="$2"; shift 2 ;;
+        --suite) SUITE="$2"; shift 2 ;;
+        --skill) SKILL_FILE="$2"; shift 2 ;;
+        --skill-name) SKILL_NAME="$2"; shift 2 ;;
+        --out) REPORTS_DIR="$2"; shift 2 ;;
+        --eval-out) EVAL_OUT="$2"; shift 2 ;;
+        --agent) AGENT="$2"; shift 2 ;;
+        --model) AGY_MODEL="$2"; shift 2 ;;
+        --clean) CLEAN=1; shift ;;
+        --note) NOTE="$2"; shift 2 ;;
+        --control-prefix) CONTROL_PREFIX="$2"; shift 2 ;;
+        --skill-prefix) SKILL_PREFIX="$2"; shift 2 ;;
+        *) echo "Unknown flag: $1" >&2; exit 2 ;;
+      esac
+    done
+
+    if [[ -z "$REPO" || -z "$SUITE" || -z "$SKILL_FILE" || -z "$REPORTS_DIR" ]]; then
+      echo "Usage: skill-bench run --repo <repo> --suite <suite.jsonl> --skill <SKILL.md> --out <reportsDir> [--skill-name <name>] [--eval-out <dir>] [--agent agy|gemini] [--model <agy model>] [--clean] [--note <text>]" >&2
+      exit 2
+    fi
+
+    if [[ -z "$SKILL_NAME" ]]; then
+      SKILL_NAME="$(basename "$(dirname "$SKILL_FILE")")"
+    fi
+
+    mkdir -p "$REPORTS_DIR"
+    if [[ "$CLEAN" -eq 1 ]]; then
+      rm -f "$REPORTS_DIR/${CONTROL_PREFIX}"*.md "$REPORTS_DIR/${SKILL_PREFIX}"*.md
+    fi
+
+    SKILL_BODY="$(cat "$SKILL_FILE")"
+
+    python3 - "$SUITE" <<'PY' | while IFS=$'\t' read -r IDX ID TOPIC PROMPT TARGETS; do
+import json, sys
+with open(sys.argv[1], 'r', encoding='utf-8') as f:
+    for line in f:
+        line = line.strip()
+        if not line:
+            continue
+        t = json.loads(line)
+        print(f"{t['index']}\t{t['id']}\t{t['topic']}\t{t['prompt']}\t{','.join(t.get('targetFiles', []))}")
+PY
+      CTRL_OUT="$REPORTS_DIR/${CONTROL_PREFIX}${IDX}.md"
+      SKILL_OUT="$REPORTS_DIR/${SKILL_PREFIX}${IDX}.md"
+
+      CTRL_PROMPT="Direct codebase inspection (Control) in ${REPO}. Topic: ${TOPIC}. Target files: ${TARGETS}. ${PROMPT} Write a concise markdown report with verified file:line citations and code snippets."
+      SKILL_PROMPT="Follow this skill strictly:\n${SKILL_BODY}\n\nRepository: ${REPO}. Topic: ${TOPIC}. Target files: ${TARGETS}. ${PROMPT} Write a thorough markdown report with verified file:line citations, code snippets, and a Claim/Verdict Ledger. Never invent external citations or unverified code recommendations."
+
+      echo "=== Task ${IDX}: ${ID} (Control) ==="
+      case "$AGENT" in
+        gemini) (cd "$REPO" && gemini -p "$CTRL_PROMPT") > "$CTRL_OUT" ;;
+        agy)    (cd "$REPO" && "$CODEBOX_ROOT/bin/agy-run" "$AGY_MODEL" gemini-4-hydrogen-high --dangerously-skip-permissions --disable-slash-commands --print-timeout 0 -p "$CTRL_PROMPT") > "$CTRL_OUT" ;;
+        *)      echo "Unsupported agent: $AGENT" >&2; exit 2 ;;
+      esac
+
+      echo "=== Task ${IDX}: ${ID} (Skill: ${SKILL_NAME}) ==="
+      case "$AGENT" in
+        gemini) (cd "$REPO" && gemini -p "$SKILL_PROMPT") > "$SKILL_OUT" ;;
+        agy)    (cd "$REPO" && "$CODEBOX_ROOT/bin/agy-run" "$AGY_MODEL" gemini-4-hydrogen-high --dangerously-skip-permissions --disable-slash-commands --print-timeout 0 -p "$SKILL_PROMPT") > "$SKILL_OUT" ;;
+        *)      echo "Unsupported agent: $AGENT" >&2; exit 2 ;;
+      esac
+    done
+
+    EVAL_ARGS=(bench skill-eval --repo "$REPO" --reports "$REPORTS_DIR" --skill-name "$SKILL_NAME" --suite "$SUITE" --control-prefix "$CONTROL_PREFIX" --skill-prefix "$SKILL_PREFIX")
+    [[ -n "$EVAL_OUT" ]] && EVAL_ARGS+=(--out "$EVAL_OUT")
+    [[ -n "$NOTE" ]] && EVAL_ARGS+=(--note "$NOTE")
+    exec "$TREEJEV" "${EVAL_ARGS[@]}"
+    ;;
+
+  *)
+    cat <<'EOF'
+Usage:
+  skill-bench eval     --repo <repo> --reports <dir> [--skill-name <name>] [--suite <suite.jsonl>] [--out <dir>] [--control-prefix <p>] [--skill-prefix <p>] [--note <text>]
+  skill-bench compare  --a <runA_dir> --b <runB_dir>
+  skill-bench scaffold --skill <name> --out <suite.jsonl>
+  skill-bench run      --repo <repo> --suite <suite.jsonl> --skill <SKILL.md> --out <reportsDir> [--skill-name <name>] [--control-prefix <p>] [--skill-prefix <p>] [--eval-out <dir>] [--agent agy|gemini] [--model <agy model>] [--clean] [--note <text>]
+EOF
+    ;;
+esac

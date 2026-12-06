@@ -1,0 +1,14 @@
+{
+  "name": "codebox",
+  "owner": {
+    "name": "Eli Baumgardner"
+  },
+  "plugins": [
+    {
+      "name": "codebox",
+      "source": "./",
+      "description": "The research pipeline (analyze, review, propose, implement), the refactor.* C++ suite and its design-rule gates"
+    }
+  ],
+  "description": "CodeBox, as a Claude Code plugin"
+}

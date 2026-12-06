@@ -1,0 +1,27 @@
+description = "Fix the shape of the report an analysis run just wrote, so the pipeline can review it"
+
+prompt = """
+You have just finished an analysis run on this project, and the research pipeline could not take its output to review. The pipeline reviews exactly one new report per run, saved in `.claude/context/Analysis/Unreviewed/ProgramAudits/` (program audit) or `.claude/context/Analysis/Unreviewed/ResearchReports/` (research report). Your research is not being redone: fix only the files, and keep every finding, source and section you wrote.
+
+What the pipeline found:
+
+@{problems}
+
+How to fix each kind of problem:
+
+- **More than one new report:** merge them into one report. Keep the report that answers the subject most directly as the base, fold every other one's findings, research, sources and Subject Ledger rows into its matching sections, removing repeats, and save the result in the subfolder that matches its type. Then delete the other new files. One report may hold both directions of work: put inward findings under its own *Findings* section rather than in a second file.
+- **No new report:** if you wrote the report somewhere else, move it into the matching subfolder. If you never saved it, write it now from your work, following the same layout, and save it there.
+- **A report outside the two subfolders:** move it into `ProgramAudits/` or `ResearchReports/` by its type.
+- **The subject is not quoted verbatim:** put the owner's subject, below, character for character, in the report's `## Subject` section.
+- **No Subject Ledger:** add a `## Subject Ledger` section, one row per ask, constraint, permission, example and term in the subject, each quoted in the owner's words and naming the section that answers it.
+
+`tracker.md` is not a report and never counts as one. Touch no other file in `Unreviewed/`, and nothing outside `.claude/context/Analysis/Unreviewed/`.
+
+The owner's subject, verbatim:
+
+<subject>
+{{args}}
+</subject>
+
+When you are done, reply with the path of the one report.
+"""

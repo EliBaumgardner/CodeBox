@@ -1,0 +1,48 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/session-rules.sh\" --hook",
+            "timeout": 20,
+            "statusMessage": "Loading design rules"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/each-repo.sh\" --file refactor-gate.sh",
+            "timeout": 15,
+            "statusMessage": "Checking for hand-run extract/inline"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/each-repo.sh\" --file design-rules.sh --hook post-tool",
+            "timeout": 15,
+            "statusMessage": "Checking design rules"
+          },
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/each-repo.sh\" --file readability.sh --hook post-tool",
+            "timeout": 15,
+            "statusMessage": "Checking readability"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "id": "codebox",
+  "name": "codebox gates",
+  "description": "codebox's gates sequenced by TreeJev. Add the project's turn tree as a tree step on UserPromptSubmit whose actions set values.mode, and checks its actions owe under checks with an owedChecks step in their lane.",
+  "plugins": [
+    "codebox"
+  ],
+  "reportTrees": true,
+  "injectInstructions": false,
+  "checks": {},
+  "lanes": {
+    "UserPromptSubmit": {
+      "steps": [
+        {
+          "id": "snapshot",
+          "label": "Snapshot sources",
+          "kind": "command",
+          "command": "\"$TREEJEV_PLUGIN_CODEBOX/bin/turn-scope.sh\" --snapshot \"$TREEJEV_SESSION\""
+        },
+        {
+          "id": "design-context",
+          "label": "Design-rule context",
+          "kind": "command",
+          "command": "\"$TREEJEV_PLUGIN_CODEBOX/bin/design-rules.sh\" --turn-context"
+        }
+      ]
+    },
+    "Stop": {
+      "steps": [
+        {
+          "id": "design-gate",
+          "label": "Design-rule gate",
+          "kind": "command",
+          "command": "\"$TREEJEV_PLUGIN_CODEBOX/bin/each-repo.sh\" --turn design-rules.sh --hook stop"
+        },
+        {
+          "id": "readability-gate",
+          "label": "Readability gate",
+          "kind": "command",
+          "command": "\"$TREEJEV_PLUGIN_CODEBOX/bin/each-repo.sh\" --turn readability.sh --hook stop"
+        },
+        {
+          "id": "source-lines",
+          "label": "Count source lines",
+          "kind": "command",
+          "command": "\"$TREEJEV_PLUGIN_CODEBOX/bin/source-lines.sh\""
+        },
+        {
+          "id": "report",
+          "label": "Tree report",
+          "kind": "treeReport"
+        }
+      ]
+    },
+    "PreToolUse": {
+      "steps": [
+        {
+          "id": "record-edits",
+          "label": "Record edits",
+          "kind": "command",
+          "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+          "command": "file=$(jq -r '.tool_input.file_path // .tool_input.notebook_path // \"\"'); [ -z \"$file\" ] || \"$TREEJEV_PLUGIN_CODEBOX/bin/turn-scope.sh\" --record \"$file\" \"$TREEJEV_SESSION\""
+        }
+      ]
+    }
+  }
+}

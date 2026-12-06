@@ -1,0 +1,8 @@
+{
+  "name": "codebox",
+  "description": "The analyze / review / propose / implement research pipeline, the refactor.* C++ refactoring suite as slash commands and skills, and the design-rule, readability and deep-pass gates that hold edits to a project's rules",
+  "version": "0.17.152",
+  "author": {
+    "name": "Eli Baumgardner"
+  }
+}

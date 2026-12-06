@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codebox"
+version = "0.1.0"
+description = "Clang- and tree-sitter-driven C++ refactoring commands, gates, and treeval evaluation harness"
+requires-python = ">=3.11"
+dependencies = ["tree_sitter", "tree_sitter_cpp", "libclang"]
+
+[project.scripts]
+"refactor.init" = "refactor.cli:init"
+"refactor.encap" = "refactor.cli:encap"
+"refactor.decap" = "refactor.cli:decap"
+"refactor.replace" = "refactor.cli:replace"
+"refactor.rewrite" = "refactor.cli:rewrite"
+"refactor.edit" = "refactor.cli:edit"
+"refactor.undo" = "refactor.cli:undo"
+"refactor.smell" = "refactor.cli:smell"
+"refactor.tidy" = "refactor.cli:tidy"
+"refactor.find" = "refactor.cli:find"
+"refactor.refs" = "refactor.cli:refs"
+"refactor.callers" = "refactor.cli:callers"
+"refactor.reach" = "refactor.cli:reach"
+"refactor.show" = "refactor.cli:show"
+"refactor.turn" = "refactor.cli:turn"
+"refactor.help" = "refactor.cli:help"
+"refactor.const_exper" = "refactor.cli:const_exper"
+"refactor.constexpr" = "refactor.cli:constexpr"
+"refactor.order" = "refactor.cli:order"
+"refactor.units" = "refactor.cli:units"
+"refactor.grouping" = "refactor.cli:grouping"
+"refactor.decompose" = "refactor.cli:decompose"
+"tree-eval" = "treeval.cli:main"
+"label-turn" = "treeval.labelturn:main"
+"session-data" = "treeval.collect:main"
+
+[tool.setuptools]
+packages = ["codebox_core", "refactor", "refactor.reading", "refactor.editing", "refactor.reporting", "treeval"]
+
+[tool.setuptools.package-data]
+refactor = ["cxx-scan.awk"]
+
+[tool.pytest.ini_options]
+testpaths = ["refactor/tests", "treeval/tests", "bin/tests"]
+pythonpath = ["."]

@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# sync-live [--check]
+# Makes the latest TreeJev and the latest CodeBox the ones that run, and prints only what it did or could not do:
+#   1. rebuilds TreeJev's dist/cli.js when its source is newer (hooks and every new MCP server run that bundle),
+#   2. installs TreeJev's hook script when the repository's copy differs from ~/.treejev/bin/treejev-hook,
+#   3. regenerates treejev/TreeJevAgentProtocol.md when the project's flow is newer than it,
+#   4. bumps the plugin's patch version and runs `claude plugin update` when its files differ from the installed copy.
+# --check only reports, and exits 1 when something is out of date. A running Claude Code session keeps the code it
+# started with, so a change to the plugin or the bundle reaches the next session.
+# Inside a replay (CODEBOX_REPLAY set) it does nothing: a replayed session never changes what is installed.
+set -uo pipefail
+
+[ -n "${CODEBOX_REPLAY:-}" ] && exit 0
+
+mode=sync
+case "${1:-}" in
+    "") ;;
+    --check) mode=check ;;
+    *)
+        echo "usage: sync-live [--check]" >&2
+        exit 2
+        ;;
+esac
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+suite_root="$(cd "$here/.." && pwd)"
+case "$suite_root" in
+    */plugins/cache/*)
+        suite_root="$(jq -r '.codebox.source.path // empty' "${SYNC_LIVE_MARKETPLACES:-$HOME/.claude/plugins/known_marketplaces.json}" 2>/dev/null)"
+        [ -d "$suite_root/.claude-plugin" ] || exit 0
+        ;;
+esac
+project="${CLAUDE_PROJECT_DIR:-$PWD}"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/codebox"
+lock="$state_dir/sync-live.lock"
+stuck_file="$state_dir/sync-live.stuck"
+status=0
+
+say() {
+    printf 'sync-live: %s\n' "$*"
+}
+
+bad() {
+    status=1
+    say "$*"
+}
+
+mkdir -p "$state_dir"
+if ! mkdir "$lock" 2>/dev/null; then
+    if [ -n "$(find "$lock" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then
+        rm -rf "$lock"
+        mkdir "$lock" 2>/dev/null || exit 0
+    else
+        exit 0
+    fi
+fi
+trap 'rmdir "$lock" 2>/dev/null' EXIT
+
+treejev_root="${SYNC_LIVE_TREEJEV_ROOT:-}"
+if [ -z "$treejev_root" ] && command -v treejev >/dev/null 2>&1; then
+    treejev_root="$(cd "$(dirname "$(readlink -f "$(command -v treejev)")")/.." 2>/dev/null && pwd)"
+fi
+
+bundle_is_stale() {
+    [ ! -f "$1/dist/cli.js" ] \
+        || find "$1/src" "$1/scripts" "$1/package.json" -type f -newer "$1/dist/cli.js" 2>/dev/null | grep -q .
+}
+
+sync_bundle() {
+    local out
+    bundle_is_stale "$treejev_root" || return 0
+    if [ "$mode" = check ]; then
+        bad "the TreeJev bundle $treejev_root/dist/cli.js is older than its source"
+        return
+    fi
+    if out="$(cd "$treejev_root" && "${SYNC_LIVE_NODE:-node}" scripts/build-cli.js 2>&1)" && ! bundle_is_stale "$treejev_root"; then
+        say "rebuilt the TreeJev bundle ($treejev_root/dist/cli.js); new sessions run it"
+    else
+        bad "FAILED to rebuild the TreeJev bundle: $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+    fi
+}
+
+sync_hook() {
+    local template="$treejev_root/bin/treejev-hook"
+    local installed="${SYNC_LIVE_HOOK:-$HOME/.treejev/bin/treejev-hook}"
+    [ -f "$template" ] || return 0
+    cmp -s "$template" "$installed" && return 0
+    if [ "$mode" = check ]; then
+        bad "the installed hook script $installed differs from $template"
+        return
+    fi
+    if { [ ! -f "$installed" ] || cp "$installed" "$installed.before-sync"; } && cp "$template" "$installed" && chmod +x "$installed"; then
+        say "installed the updated hook script $installed (the old one is kept as $installed.before-sync)"
+    else
+        bad "FAILED to install the hook script $installed"
+    fi
+}
+
+sync_protocol() {
+    local treejev_dir="$project/treejev"
+    [ -d "$project/tooling/treejev" ] && treejev_dir="$project/tooling/treejev"
+    local protocol="$treejev_dir/TreeJevAgentProtocol.md"
+    [ -d "$treejev_dir/flows" ] && [ -f "$protocol" ] || return 0
+    find "$treejev_dir/flows" -name '*.json' -newer "$protocol" 2>/dev/null | grep -q . || return 0
+    if [ "$mode" = check ]; then
+        bad "$protocol is older than the flow"
+        return
+    fi
+    if (cd "$project" && "${SYNC_LIVE_TREEJEV:-treejev}" flow sync >/dev/null 2>&1); then
+        say "regenerated $protocol from the flow"
+    else
+        bad "FAILED to regenerate $protocol (treejev flow sync)"
+    fi
+}
+
+plugin_version() {
+    jq -r '.version' "$suite_root/.claude-plugin/plugin.json"
+}
+
+differing_files() {
+    local file top
+    (cd "$suite_root" && git ls-files -co --exclude-standard) | while IFS= read -r file; do
+        top="${file%%/*}"
+        [ -d "$1/$top" ] || continue
+        cmp -s "$suite_root/$file" "$1/$file" || printf '%s\n' "$file"
+    done
+}
+
+next_patch() {
+    printf '%s' "$1" | awk -F. '{ printf "%s.%s.%d", $1, $2, $3 + 1 }'
+}
+
+sync_plugin() {
+    local cache_root="${SYNC_LIVE_CACHE:-$HOME/.claude/plugins/cache/codebox/codebox}"
+    local version installed differing signature new_version out
+    version="$(plugin_version)"
+    installed="$cache_root/$version"
+    if [ -d "$installed" ]; then
+        differing="$(differing_files "$installed")"
+        [ -n "$differing" ] || { rm -f "$stuck_file"; return 0; }
+        signature="$(cd "$suite_root" && printf '%s\n' "$differing" | while IFS= read -r f; do cksum "$f"; done | cksum)"
+        if [ "$mode" = check ]; then
+            bad "the installed plugin $version differs from the working tree in $(printf '%s\n' "$differing" | wc -l | tr -d ' ') files"
+            return
+        fi
+        if [ "$(cat "$stuck_file" 2>/dev/null)" = "$signature" ]; then
+            bad "the installed plugin still differs after the last update; not retrying until those files change"
+            return
+        fi
+        new_version="$(next_patch "$version")"
+        sed "s/\"version\": \"$version\"/\"version\": \"$new_version\"/" "$suite_root/.claude-plugin/plugin.json" > "$state_dir/plugin.json.new" \
+            && mv "$state_dir/plugin.json.new" "$suite_root/.claude-plugin/plugin.json"
+        version="$new_version"
+        installed="$cache_root/$version"
+    elif [ "$mode" = check ]; then
+        bad "the plugin version $version is not installed"
+        return
+    fi
+    if ! out="$(cd "$project" && "${SYNC_LIVE_CLAUDE:-claude}" plugin update codebox@codebox --scope project 2>&1)"; then
+        bad "FAILED to update the plugin to $version: $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"
+        return
+    fi
+    differing="$(differing_files "$installed")"
+    if [ -n "$differing" ]; then
+        (cd "$suite_root" && printf '%s\n' "$differing" | while IFS= read -r f; do cksum "$f"; done | cksum) > "$stuck_file"
+        bad "FAILED: the installed plugin $version still differs in: $(printf '%s' "$differing" | head -n 3 | tr '\n' ' ')"
+        return
+    fi
+    rm -f "$stuck_file"
+    say "updated the CodeBox plugin to $version; restart Claude Code to load it"
+}
+
+if [ -n "$treejev_root" ] && [ -d "$treejev_root" ]; then
+    sync_bundle
+    sync_hook
+    sync_protocol
+fi
+sync_plugin
+exit "$status"

@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+if [ $# -lt 2 ]; then
+    echo "usage: agy-run <model> <fallback model; empty means gemini-4-hydrogen-high> <agy arguments...>" >&2
+    exit 2
+fi
+preferred="$1"
+fallback="${2:-gemini-4-hydrogen-high}"
+shift 2
+
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/codebox"
+quota_file="$state_dir/agy-quota.tsv"
+unknown_reset_seconds=900
+mkdir -p "$state_dir"
+
+blocked_until() {
+    if [ -f "$quota_file" ]; then
+        awk -F'\t' -v model="$1" '$1 == model && $2 > latest { latest = $2 } END { print latest + 0 }' "$quota_file"
+    else
+        echo 0
+    fi
+}
+
+reset_seconds() {
+    local wait hours minutes seconds
+    wait="$(grep -oE 'Resets in [0-9hms]+' "$1" | head -1 | sed 's/Resets in //')"
+    if [ -z "$wait" ]; then
+        echo "$unknown_reset_seconds"
+        return
+    fi
+    hours="$(printf '%s' "$wait" | grep -oE '[0-9]+h' | tr -d h)"
+    minutes="$(printf '%s' "$wait" | grep -oE '[0-9]+m' | tr -d m)"
+    seconds="$(printf '%s' "$wait" | grep -oE '[0-9]+s' | tr -d s)"
+    echo $(( ${hours:-0} * 3600 + ${minutes:-0} * 60 + ${seconds:-0} ))
+}
+
+run_agy() {
+    echo "codebox-agy: ran on $1"
+    agy --model "$1" "${@:2}" 2>&1 | tee "$output"
+    return "${PIPESTATUS[0]}"
+}
+
+output="$(mktemp "${TMPDIR:-/tmp}/agy-run.XXXXXX")"
+trap 'rm -f "$output"' EXIT
+
+now="$(date +%s)"
+until_epoch="$(blocked_until "$preferred")"
+model="$preferred"
+if [ -n "$fallback" ] && [ "$fallback" != "$preferred" ] && [ "$until_epoch" -gt "$now" ]; then
+    model="$fallback"
+    echo "codebox-agy: $preferred is out of quota until $(date -r "$until_epoch" '+%H:%M'); using $fallback"
+fi
+
+run_agy "$model" "$@"
+status=$?
+
+if [ "$status" -ne 0 ] && [ "$model" = "$preferred" ] && [ -n "$fallback" ] && [ "$fallback" != "$preferred" ] \
+    && grep -qE 'RESOURCE_EXHAUSTED|quota reached|not recognized as a known model' "$output"; then
+    wait_seconds="$(reset_seconds "$output")"
+    until_epoch=$(( $(date +%s) + wait_seconds ))
+    printf '%s\t%s\n' "$preferred" "$until_epoch" >> "$quota_file"
+    echo "codebox-agy: $preferred is out of quota or not offered until $(date -r "$until_epoch" '+%H:%M'); running the whole prompt again on $fallback"
+    run_agy "$fallback" "$@"
+    status=$?
+fi
+
+exit "$status"

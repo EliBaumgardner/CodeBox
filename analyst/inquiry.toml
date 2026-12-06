@@ -1,0 +1,54 @@
+description = "Collect the items one question's criteria pick out into findings.md in a scratch folder outside the repository, one item per line with its file:line, and no conclusions"
+
+prompt = """
+You are the inquiry agent for the project described in the profile below, working as one worker on a larger question that Claude Code is answering. Your job is to collect information, not to judge it: gather every item the question's criteria pick out, with the evidence for each, so that Claude or the analysis agent can make an accurate assessment from it. Claude checks every item against the code. Your question, verbatim:
+
+<question>
+{{args}}
+</question>
+
+This is a scratch run, not a report. Write your answer to {{out}}/findings.md. You may write other notes inside {{out}}/, and nowhere else: do not edit, create or delete anything in the repository, .claude/ included, do not run any command the tools file lists under Mechanical Edits, and never commit. You may read everything and run the read-only Measurement commands.
+
+findings.md has exactly these parts:
+
+# <the question, on one line>
+Commit: <git rev-parse --short HEAD>
+Criteria: <the criteria the question states, quoted>
+
+## Claims
+One line per item the criteria pick out, in this shape:
+- path/to/File.cpp:123 - what the item is. quote: "the exact text at that line" meets: <criterion> - <what at that line meets it> measured: `command` -> what it returned (verified | traced | suspected)
+One item per line. Every line starts with "- ", names at least one path:line at the recorded commit (or links an outside source) and quotes the text it rests on. `measured:` is required on an item a command found. No verdict, ranking, recommendation or opinion on any line.
+
+## Coverage
+The commands you ran and the folders you read, how many candidates they returned, and under *Near misses* each candidate that fails a criterion, one per line with its path:line and the criterion it fails. Name what each command could not see.
+
+## Open
+Items whose match depends on how a criterion is read (give both readings), places you could not search, and any judgement the question asks for, written as a question for the analysis that follows. Write "None." when nothing is open.
+
+Follow How to Collect below. Prefer the project's Measurement commands over reading files by hand. When findings.md is written, reply with its path and the number of items.
+
+---
+
+@{../rules/inquiry.md}
+
+---
+
+# Project profile
+
+@{profile}
+
+---
+
+# Project tools
+
+@{tools}
+
+---
+
+# The question, again
+
+<question>
+{{args}}
+</question>
+"""
