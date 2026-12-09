@@ -4,12 +4,17 @@
     github       = "EliBaumgardner/SequenceTree-ai-data"
     github_clone = "~/.sessiondata/SequenceTree-ai-data.git"      (optional; this is the default)
 
-The local repository is bare: it holds git's compressed history and no working files. A sink call only records which file
+The local repository is a bare, shallow, blobless clone (`--depth=1 --filter=blob:none`): the last commit and its trees,
+about half a megabyte, with no history and no file contents; `read_blobs` fetches only the contents it is asked for. It
+exists only while a run needs it: `finish` deletes it once GitHub holds every local commit, so the data never
+accumulates on this machine, and the next run clones it again in under a second. The lock and the push stamp sit beside
+it in `~/.sessiondata`, so they outlive the clone. A sink call only records which file
 (or text) goes to `<project>/<relative>` (a folder that holds a git repository of its own is not session data and is skipped); nothing is read or copied yet. `finish`, called once at the end of each collector
 run, reads each recorded file from where it already lives, skips every file whose content is what the last commit already
 holds, and writes the rest into one commit with `git fast-import`, then pushes. Nothing is redacted. A commit
-that cannot be pushed stays in the repository and goes out with the next push, so a missing network loses nothing. Writers
-take the repository's lock, so a collector run and a ledger append never write at once. `read_rows` is how the eval
+that cannot be pushed stays in the repository, which is then kept, and goes out with the next push, so a missing network
+loses nothing. Every reader and writer takes the lock before it opens the clone, so a collector run and a ledger append
+never write at once and no reader finds the clone deleted under it. `read_rows` is how the eval
 ledger is read: the ledger lives in the repository (`<project>/eval/ledger.jsonl`) and nowhere on this machine.
 `read_file` reads any other file of the project's part of the hub (the per-prompt table, a transcript, a snapshot).
 `remove_folder` takes a folder out of the hub in the next commit (its files stay in the history).
@@ -34,6 +39,7 @@ import fcntl
 import fnmatch
 import hashlib
 import json
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -70,10 +76,10 @@ def clone_of(settings: dict) -> Path:
     return DEFAULT_CLONE_FOLDER / f"{repository_of(settings).split('/')[-1]}.git"
 
 
-def git(clone: Path, *args: str, seconds: int = GIT_SECONDS) -> subprocess.CompletedProcess:
+def git(clone: Path, *args: str, seconds: int = GIT_SECONDS, stdin: bytes | None = None) -> subprocess.CompletedProcess:
     command = ["git", "-C", str(clone), *args]
     try:
-        return subprocess.run(command, capture_output=True, timeout=seconds)
+        return subprocess.run(command, input=stdin, capture_output=True, timeout=seconds)
     except (OSError, subprocess.TimeoutExpired) as error:
         return subprocess.CompletedProcess(command, 1, b"", str(error).encode())
 
@@ -86,7 +92,8 @@ def ensure_clone(settings: dict) -> Path | None:
         return clone
     clone.parent.mkdir(parents=True, exist_ok=True)
     try:
-        done = subprocess.run(["gh", "repo", "clone", repository_of(settings), str(clone), "--", "--bare"], capture_output=True, timeout=PUSH_SECONDS)
+        done = subprocess.run(["gh", "repo", "clone", repository_of(settings), str(clone), "--", "--bare", "--depth=1", "--filter=blob:none"],
+                              capture_output=True, timeout=PUSH_SECONDS)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if done.returncode != 0:
@@ -98,9 +105,10 @@ def ensure_clone(settings: dict) -> Path | None:
 
 class Locked:
     def __init__(self, clone: Path):
-        self.path = clone / LOCK
+        self.path = clone.parent / LOCK
 
     def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.handle = open(self.path, "w")
         deadline = time.time() + LOCK_SECONDS
         while True:
@@ -159,6 +167,11 @@ def tree_of(clone: Path) -> dict[str, str]:
 def read_blobs(clone: Path, shas: list[str]) -> dict[str, bytes]:
     if not shas:
         return {}
+    present = set(git(clone, "cat-file", "--batch-check=%(objectname)", "--batch-all-objects", "--unordered").stdout.decode().split())
+    missing = sorted(set(shas) - present)
+    if missing:
+        git(clone, "-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no",
+            "--filter=blob:none", "--stdin", "origin", stdin="".join(sha + "\n" for sha in missing).encode(), seconds=PUSH_SECONDS)
     request = "".join(sha + "\n" for sha in shas).encode()
     output = subprocess.run(["git", "-C", str(clone), "cat-file", "--batch"], input=request, capture_output=True, timeout=GIT_SECONDS).stdout
     blobs, position = {}, 0
@@ -251,7 +264,7 @@ def ahead_of_remote(clone: Path) -> bool:
 
 def throttle(clone: Path) -> None:
     try:
-        wait = float((clone / STAMP).read_text()) + PUSH_INTERVAL_SECONDS - time.time()
+        wait = float((clone.parent / STAMP).read_text()) + PUSH_INTERVAL_SECONDS - time.time()
     except (OSError, ValueError):
         wait = 0
     if wait > 0:
@@ -263,7 +276,7 @@ def push(clone: Path) -> bool:
         return True
     throttle(clone)
     done = git(clone, "-c", "http.postBuffer=524288000", "push", "-q", "origin", f"{BRANCH}:{BRANCH}", seconds=PUSH_SECONDS)
-    (clone / STAMP).write_text(str(time.time()))
+    (clone.parent / STAMP).write_text(str(time.time()))
     return done.returncode == 0
 
 
@@ -287,12 +300,14 @@ def commit_files(settings: dict, clone: Path, files: dict[str, Path | bytes], la
 
 
 def send_rows(rows: list[dict], settings: dict) -> bool:
-    clone = ensure_clone(settings)
-    if clone is None:
+    if not repository_of(settings):
         return False
     path = repo_path(settings, "eval/ledger.jsonl")
     try:
-        with Locked(clone):
+        with Locked(clone_of(settings)):
+            clone = ensure_clone(settings)
+            if clone is None:
+                return False
             sha = tree_of(clone).get(path)
             earlier = read_blobs(clone, [sha])[sha] if sha else b""
             added = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
@@ -302,37 +317,39 @@ def send_rows(rows: list[dict], settings: dict) -> bool:
 
 
 def read_rows(settings: dict) -> list[dict]:
-    clone = ensure_clone(settings)
-    if clone is None:
-        raise OSError("the session-data repository is not available")
-    sha = tree_of(clone).get(repo_path(settings, "eval/ledger.jsonl"))
-    if sha is None:
-        return []
-    return [json.loads(line) for line in read_blobs(clone, [sha])[sha].decode("utf-8").splitlines() if line.strip()]
+    raw = read_file(settings, "eval/ledger.jsonl") or b""
+    return [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
 
 
 def read_file(settings: dict, relative: str) -> bytes | None:
-    clone = ensure_clone(settings)
-    if clone is None:
+    if not repository_of(settings):
         raise OSError("the session-data repository is not available")
-    sha = tree_of(clone).get(repo_path(settings, relative))
-    if sha is None:
-        return None
-    return read_blobs(clone, [sha])[sha]
+    with Locked(clone_of(settings)):
+        clone = ensure_clone(settings)
+        if clone is None:
+            raise OSError("the session-data repository is not available")
+        sha = tree_of(clone).get(repo_path(settings, relative))
+        if sha is None:
+            return None
+        return read_blobs(clone, [sha])[sha]
 
 
 def finish(settings: dict, label: str, session: str | None = None) -> bool:
-    clone = ensure_clone(settings)
-    if clone is None:
+    if not repository_of(settings):
         return False
     try:
-        with Locked(clone):
+        with Locked(clone_of(settings)):
+            clone = ensure_clone(settings)
+            if clone is None:
+                return False
             tree = tree_of(clone)
             merged_tables(clone, tree)
             for folder in removals:
                 pending.update({path: None for path in tree if path.startswith(folder + "/")})
             files = dict(pending)
             done = commit_files(settings, clone, files, label, session, True)
+            if done and not ahead_of_remote(clone):
+                shutil.rmtree(clone)
     except OSError:
         return False
     pending.clear()

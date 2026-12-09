@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-usage="usage: unit-check.sh <tree> <pattern | --grouping | --decompose> [paths... | file:first-last...] [--whole]"
+usage="usage: unit-check.sh <tree> <pattern | --grouping | --decompose | --tests | --homes> [paths... | file:first-last...] [--whole]"
 tree="${1:?$usage}"
 producer="${2:?$usage}"
 shift 2
@@ -29,6 +29,10 @@ if [ "$producer" = "--grouping" ]; then
     command=(refactor.grouping ${paths[@]+"${paths[@]}"} ${scope[@]+"${scope[@]}"})
 elif [ "$producer" = "--decompose" ]; then
     command=(refactor.decompose ${paths[@]+"${paths[@]}"} ${scope[@]+"${scope[@]}"})
+elif [ "$producer" = "--tests" ]; then
+    command=("$(dirname "${BASH_SOURCE[0]}")/test-units.py" ${paths[@]+"${paths[@]}"} ${scope[@]+"${scope[@]}"})
+elif [ "$producer" = "--homes" ]; then
+    command=("$(dirname "${BASH_SOURCE[0]}")/home-units.py" ${paths[@]+"${paths[@]}"} ${scope[@]+"${scope[@]}"})
 else
     command=(refactor.units "$producer" ${paths[@]+"${paths[@]}"} ${scope[@]+"${scope[@]}"})
 fi

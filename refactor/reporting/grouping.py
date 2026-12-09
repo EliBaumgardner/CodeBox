@@ -36,6 +36,10 @@ NAMESPACE_HEAD = re.compile(r"\bnamespace(?:\s+([A-Za-z_][\w:]*))?\s*\{")
 NOT_MEMBER_WORDS = ("using", "typedef", "friend", "template", "struct", "class", "enum", "union", "virtual", "explicit", "operator")
 DECLARATION_SKIP_WORDS = ("using", "typedef", "friend", "template", "struct", "class", "enum", "union", "return", "public", "private", "protected")
 COMPOSED = "composed classes"
+NAME_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z0-9]+")
+INITIALIZER = re.compile(r"(?<![=!<>])=(?!=)")
+UNDIVIDED_FROM = 4
+CALLED_NAME = re.compile(r"([A-Za-z_][\w:]*)\s*\(")
 
 
 def numbered(lines, first, last):
@@ -108,6 +112,69 @@ def described(statement):
     return "a %s statement" % statement.kind
 
 
+def name_words(declaration):
+    """The words a declared name is made of, as seed and width in seedWidth."""
+    return {word.lower() for word in NAME_WORD.findall(declaration.operation)}
+
+
+def initializer_calls(declaration):
+    """The functions a declaration's initializer calls, as juce::roundToInt."""
+    parts = INITIALIZER.split(without_templates(declaration.flat), maxsplit=1)
+    if len(parts) < 2:
+        return set()
+    return set(CALLED_NAME.findall(parts[1]))
+
+
+def division(above, below):
+    """In words, whether a blank line inside one type family stands where the declarations change:
+    yes when every declaration on one side shares a name word, or a call in its initializer, that no
+    declaration on the other side has. Whether the sides differ in what they describe is not measured
+    here, so anything else is left to whoever reads the two sides."""
+    for side, other, where in ((above, below, "above"), (below, above, "below")):
+        if len(side) < 2:
+            continue
+        for shares, read_side in (("has %s in its name", name_words), ("calls %s in its initializer", initializer_calls)):
+            apart = set.intersection(*[read_side(d) for d in side]) - set().union(*[read_side(d) for d in other])
+            if apart:
+                return "yes - every declaration %s the blank line %s, and none on the other side does" % (where, shares % " and ".join(sorted(apart)))
+    return "unmeasured - no name word or initializer call is shared by all of one side and absent from the other (above: %s; below: %s)" % (
+        ", ".join(d.operation for d in above), ", ".join(d.operation for d in below))
+
+
+def split_family_fact(earlier, later, above, below):
+    """The fact and division of a blank line standing between two declarations of one type family."""
+    fact = "A blank line divides %s (line %d) from %s (line %d), and both belong to one type family." % (
+        described(earlier), earlier.first, described(later), later.first)
+    return fact, {"object": "none", "setters": "no - they are declarations", "division": division(above, below)}
+
+
+def shared_clusters(declarations):
+    """In words, each run of two or more adjacent declarations that share a name word or an initializer
+    call the rest of their group lacks: the smaller groups a reader may see inside one type family."""
+    found = {}
+    for shares, read_side in (("%s in their names", name_words), ("a call of %s", initializer_calls)):
+        sides = [read_side(d) for d in declarations]
+        for word in sorted(set().union(*sides)):
+            have = [index for index, side in enumerate(sides) if word in side]
+            if 2 <= len(have) < len(declarations) and have == list(range(have[0], have[-1] + 1)):
+                found.setdefault((have[0], have[-1]), []).append(shares % word)
+    return ["%s share %s" % (", ".join(d.operation for d in declarations[first:last + 1]), " and ".join(what))
+            for (first, last), what in sorted(found.items())]
+
+
+def undivided_family(lines, group, family):
+    """The fact and clusters of one group that holds several declarations of one type family and no
+    blank line, when some of them share what the rest lack; None for any other group."""
+    if len(group) < UNDIVIDED_FROM or any(d.multi_line() for d in group):
+        return None
+    clusters = shared_clusters(group)
+    if not clusters:
+        return None
+    fact = "The %d declarations on lines %d-%d stand as one group of one type family (%s), and some of them share what the rest lack." % (
+        len(group), group[0].first, group[-1].last, family)
+    return fact, {"statements": numbered(lines, group[0].first, group[-1].last), "clusters": "; ".join(clusters)}
+
+
 def facts_for_block(rel, func, lines, statements, selection, locals_):
     """The grouping facts of one block, each as a unit missing only its id."""
     found = []
@@ -135,7 +202,13 @@ def facts_for_block(rel, func, lines, statements, selection, locals_):
             if earlier.multi_line() or later.multi_line():
                 continue
             shared = earlier.series_key() & later.series_key()
-            if shared:
+            if shared and earlier.kind == "declaration":
+                above = [s for s in groups if earlier in s][0]
+                below = [s for s in groups if later in s][0]
+                fact, extra = split_family_fact(earlier, later, [s for s in above if s.series_key() == shared], [s for s in below if s.series_key() == shared])
+                extra["statements"] = numbered(lines, above[0].first, below[-1].last)
+                found.append(unit("splitFamily", later, fact, extra))
+            elif shared:
                 found.append(unit("split" + shared_by(shared), later, "A blank line splits %s (line %d) from %s (line %d), and both are single-line statements of the same operation or on the same object."
                                   % (described(earlier), earlier.first, described(later), later.first), {"statements": pair, "object": shared_object(shared), "setters": setters(earlier, later)}))
             continue
@@ -153,6 +226,13 @@ def facts_for_block(rel, func, lines, statements, selection, locals_):
         if not (earlier.series_key() & later.series_key()):
             found.append(unit("crowded", later, "%s (line %d) runs straight into %s (line %d) with no blank line between them."
                               % (opening(described(earlier)), earlier.first, described(later), later.first), {"statements": pair, "setters": setters(earlier, later)}))
+
+    for group in groups:
+        if any(s.kind != "declaration" or s.family != group[0].family for s in group):
+            continue
+        undivided = undivided_family(lines, group, group[0].family)
+        if undivided:
+            found.append(unit("undividedFamily", group[0], *undivided))
 
     acted = None
     previous = None
@@ -178,10 +258,10 @@ def facts_for_block(rel, func, lines, statements, selection, locals_):
                     if not shared or statement.multi_line() or other.multi_line():
                         continue
                     key = (min(shared), group[0].first)
-                    if key in reported:
+                    crossed = [s for s in statements if group[-1].last < s.first and s.last < later_group[0].first]
+                    if key in reported or (statement.kind == "declaration" and all(s.series_key() == statement.series_key() for s in crossed)):
                         continue
                     reported.add(key)
-                    crossed = [s for s in statements if group[-1].last < s.first and s.last < later_group[0].first]
                     upward = dependency(other, crossed, "it would cross", locals_)
                     downward = dependency(statement, crossed, "it would cross", locals_)
                     fixed = "no - line %d could move up beside line %d" % (other.first, statement.first)
@@ -387,8 +467,18 @@ def member_run_facts(rel, owner, lines, run, selection):
             found.append(unit("mixedTypes", later, "%s (line %d, %s) and %s (line %d, %s) share a group but neither a type family nor a set of composed classes."
                               % (opening(described(earlier)), earlier.first, earlier.grouping, described(later), later.first, later.grouping), {"statements": pair}))
         elif gap == 1 and earlier.grouping == later.grouping != COMPOSED and not (earlier.multi_line() or later.multi_line()):
-            found.append(unit("splitOperation", later, "A blank line splits %s (line %d) from %s (line %d), and both are members of one grouping (%s)."
-                              % (described(earlier), earlier.first, described(later), later.first, later.grouping), {"statements": pair, "object": "none", "setters": "no - they are data members"}))
+            above = [group for group in groups if earlier in group][0]
+            below = [group for group in groups if later in group][0]
+            fact, extra = split_family_fact(earlier, later, [m for m in above if m.grouping == later.grouping], [m for m in below if m.grouping == later.grouping])
+            extra["statements"] = numbered(lines, above[0].first, below[-1].last)
+            found.append(unit("splitFamily", later, fact, extra))
+
+    for group in groups:
+        if group[0].grouping.startswith(COMPOSED[:8]) or any(m.grouping != group[0].grouping for m in group):
+            continue
+        undivided = undivided_family(lines, group, group[0].grouping)
+        if undivided:
+            found.append(unit("undividedFamily", group[0], *undivided))
 
     reported = set()
     for g, group in enumerate(groups):
@@ -396,10 +486,10 @@ def member_run_facts(rel, owner, lines, run, selection):
             for member in group:
                 for other in later_group:
                     key = (member.grouping, group[0].first)
-                    if member.grouping != other.grouping or member.grouping == COMPOSED or key in reported:
+                    crossed = [m for m in run if group[-1].last < m.first and m.last < later_group[0].first]
+                    if member.grouping != other.grouping or member.grouping == COMPOSED or key in reported or all(m.grouping == member.grouping for m in crossed):
                         continue
                     reported.add(key)
-                    crossed = [m for m in run if group[-1].last < m.first and m.last < later_group[0].first]
                     named = {m.operation for m in crossed}
                     reads = sorted(named & {path[0] for path in other.paths})
                     fixed = "no - line %d could move up beside line %d; check that no constructor initializer list or destructor relies on the members it would cross being built before it" % (other.first, member.first)
@@ -470,12 +560,15 @@ def cmd_grouping(opts):
     units = collect_grouping_units(opts)
     if opts.brief:
         fixed = [unit for unit in units if unit.get("dependency", "").startswith("yes")]
+        divided = [unit for unit in units if unit.get("division", "").startswith("yes")]
         for unit in units:
-            if unit in fixed:
+            if unit in fixed or unit in divided:
                 continue
-            print("%s:%d %s (%s): %s" % (unit["file"], unit["line"], unit["check"], unit["function"], unit["fact"]))
+            print("%s:%d %s (%s): %s" % (unit["file"], unit["line"], unit["check"], unit["function"], " ".join([unit["fact"], unit.get("division", ""), unit.get("clusters", "")]).strip()))
         if fixed:
             print("%d more facts left out: a dependency fixes each one's order" % len(fixed))
+        if divided:
+            print("%d more facts left out: a shared name word or initializer call sets one side of each blank line apart" % len(divided))
         return 0
     print(json.dumps(units, indent=2))
     return 0

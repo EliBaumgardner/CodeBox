@@ -63,6 +63,7 @@ if [ "${1:-}" = "--turn-context" ]; then
         context="${context}  one class per .cpp - do not implement a second class there unless its header declares it"$'\n'
         context="${context}  define members in the order the header declares them, and group member variables apart from member functions"$'\n'
         context="${context}  one public: and one private: section per class - never reopen an access section you already closed"$'\n'
+        context="${context}  every header declaration you write or give a new use lives where its subject lives: a limit or default beside the value it bounds, one constant per quantity, a header holding only what its top comment says, and a shared library holding only what more than one layer needs"$'\n'
     fi
 
     printf '%s' "$context"

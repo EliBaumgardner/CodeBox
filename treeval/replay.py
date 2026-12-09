@@ -422,13 +422,14 @@ def cmd_run(args) -> int:
 
 
 def recorded_runs(settings: dict) -> list[dict]:
-    clone = githubsink.ensure_clone(settings)
-    if clone is None:
-        raise OSError("the session-data repository is not available")
-    prefix = githubsink.repo_path(settings, TURN_RECORDS_FOLDER) + "/"
-    tree = githubsink.tree_of(clone)
-    paths = sorted(path for path in tree if path.startswith(prefix) and path.endswith(".json"))
-    blobs = githubsink.read_blobs(clone, sorted({tree[path] for path in paths}))
+    with githubsink.Locked(githubsink.clone_of(settings)):
+        clone = githubsink.ensure_clone(settings)
+        if clone is None:
+            raise OSError("the session-data repository is not available")
+        prefix = githubsink.repo_path(settings, TURN_RECORDS_FOLDER) + "/"
+        tree = githubsink.tree_of(clone)
+        paths = sorted(path for path in tree if path.startswith(prefix) and path.endswith(".json"))
+        blobs = githubsink.read_blobs(clone, sorted({tree[path] for path in paths}))
     runs, seen = [], set()
     for path in paths:
         try:

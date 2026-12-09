@@ -32,6 +32,7 @@ Measure before reading files by hand. The read-only commands answer most "where"
 | Read one definition or class | `refactor.show Owner::name` |
 | House rules that are stock clang-tidy checks | `refactor.tidy <paths>` (`--fix` to apply) |
 | Lines changed this turn | `refactor.turn` |
+| Whether header declarations live in the right home (twin constants, a limit away from its value, one-layer users in a shared library, a header in a folder of another kind) | `unit-check.sh declaration_home --homes <folder or header> --whole` (codebox `bin/`; the Stop gate runs it on the turn's own declarations) |
 | A wrapper `smell` found | `refactor.decap Owner::name` |
 | A function with no callers | `refactor.decap Owner::name` (it deletes the function) |
 | Rename a variable, member or function | `refactor.replace '<selection retyped with new names>'` |

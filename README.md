@@ -75,7 +75,7 @@ In CLion, `encap`, `decap`, `replace` and `smell` can read the current editor se
 
 ### Units for judgement calls
 
-Some rules can't be settled by a pattern match. Whether a function should be split into phases, or whether a block of statements is grouped correctly, needs judgement about each case. `refactor.units`, `refactor.grouping` and `refactor.decompose` measure the facts for each candidate (the enclosing function and class, whether a constructor runs it, which blocks could be lifted and with how many parameters) and write them out as JSON units. A decision-tree runner (TreeJev) then judges each unit, so the measuring is done by code and only the judgement is left to a model.
+Some rules can't be settled by a pattern match. Whether a function should be split into phases, or whether a block of statements is grouped correctly, needs judgement about each case. `refactor.units`, `refactor.grouping`, `refactor.decompose` and `bin/home-units.py` measure the facts for each candidate (the enclosing function and class, whether a constructor runs it, which blocks could be lifted and with how many parameters, where a header declaration's users sit and which constant may hold the same quantity) and write them out as JSON units. A decision-tree runner (TreeJev) then judges each unit, so the measuring is done by code and only the judgement is left to a model.
 
 ## Context given to the agent
 
