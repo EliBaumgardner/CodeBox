@@ -55,7 +55,7 @@ snapshot() {
     rm -rf "$snap"
     mkdir -p "$snap/$sources" || return 0
     if [ -d "$sources" ]; then
-        find "$sources" -type f \( -name '*.cpp' -o -name '*.h' \) -print0 \
+        find "$sources" -type f \( "${cxx_name_tests[@]}" \) -print0 \
             | while IFS= read -r -d '' f; do
                 mkdir -p "$snap/$(dirname "$f")"
                 cp "$f" "$snap/$f"
@@ -67,10 +67,7 @@ snapshot() {
 
 record() {
     local file repo rel target
-    case "$1" in
-        *.cpp|*.h) ;;
-        *) return 0 ;;
-    esac
+    is_cxx_file "$1" || return 0
     file="$1"
     repo=$(repo_of "$file")
     [ -n "$repo" ] || return 0
@@ -79,7 +76,10 @@ record() {
     target=$(snapshot_of "$repo")
     if [ "$repo" = "$session_root" ] && [ -f "$target/.full" ]; then
         case "$rel" in
-            "$sources"/*) return 0 ;;
+            "$sources"/*)
+                grep -qxF "$rel" "$target/.written" 2>/dev/null || echo "$rel" >> "$target/.written"
+                return 0
+                ;;
         esac
     fi
     if [ -f "$target/.recorded" ] && grep -qxF "$rel" "$target/.recorded"; then
@@ -126,7 +126,11 @@ changed_files() {
             else
                 echo "$changed"
             fi
-        done
+        done | if [ "${TURN_SCOPE_ALL:-0}" = 1 ]; then
+            cat
+        else
+            grep -xF -f "$snap/.written" 2>/dev/null || true
+        fi
     fi
     if [ -f "$snap/.recorded" ]; then
         cat "$snap/.recorded"
@@ -135,12 +139,13 @@ changed_files() {
 
 raw_diff() {
     if [ ! -f "$stamp" ]; then
+        git rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
         git diff HEAD -- "${gated_specs[@]}" 2>/dev/null
         git ls-files --others --exclude-standard -- "${gated_specs[@]}" 2>/dev/null \
             | sed 's/^/new untracked file: /'
         return
     fi
-    { changed_files | grep -E '\.(cpp|h)$' || true; } | sort -u | while IFS= read -r f; do
+    { changed_files | grep -E "$cxx_suffix_pattern" || true; } | sort -u | while IFS= read -r f; do
         [ -n "$f" ] || continue
         old="$snap/$f"
         new="$f"

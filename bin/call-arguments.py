@@ -102,7 +102,8 @@ def statement_calls(node):
 
 
 def report(path, source, parser, touched):
-    tree = parser.parse(source)
+    from refactor.reading.cxx_text import parseable
+    tree = parser.parse(parseable(source))
     lines = source.decode(errors="replace").split("\n")
     for call in statement_calls(tree.root_node):
         line = call.start_point[0] + 1

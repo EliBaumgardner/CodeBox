@@ -12,15 +12,15 @@ Every part reads the session-data hub (githubsink.py) and writes what it measure
               manifest snapshot.py saved (`exact`), or only the commit of a clean tree (`commit`), or a commit with
               unknown uncommitted work (`approximate`, left out unless asked for), with the prompt, the original
               response, the label and the owner's next message
-    run       replays each task of one split `--repeats` times. A task is a git worktree at the commit with the patch
+    run       replays each task of one split `--repeats` times. Each task uses an isolated Git checkout with the recorded patch
               applied and the agent setup written in (`--arm recorded`: the setup saved with the prompt; `--arm
               current`: the setup as it is now), the conversation up to the prompt as a forked transcript, and a
-              headless Claude session in a sandbox (writes outside the worktree and network from Bash are refused)
+              headless Claude session in a sandbox (writes are confined to the checkout and private scratch space)
               with only the TreeJev hook and CODEBOX_REPLAY set, so nothing reaches the hub, the ledger or the owner's
               machine. TreeJev's hooks are given a copy of the plugin registry that names the worktree beside the project's
               own project-scope installs, since TreeJev would otherwise fall back to the user-scope installs for the
               worktree's path; Claude Code already loads the plugin from its marketplace source. `--submodules` checks
-              out each submodule at the commit the worktree records, cloned with `--shared` from the project's own
+              out each submodule at the commit the worktree records, with history up to that commit from the project's own
               checkout, so a build can run. `--check` commands run outside the sandbox: give them test targets only,
               since this project's plugin targets copy the built plugin over the system copy. A run passes when Claude exits cleanly, every `--check` command passes in the worktree, and the
               judge (headless.py, a different model) finds the new run avoids what the owner corrected (label 0)
@@ -32,8 +32,8 @@ Every part reads the session-data hub (githubsink.py) and writes what it measure
     versions  the success-label rate of each system version, with 95% intervals
     drop      takes runs out of `replay/runs` (a run made on a broken setup), refusing any run the test ledger names
 
-CodeBox and TreeJev are installed once for the whole machine, so a replay always runs them as they are now; only the
-project, its uncommitted work and its agent setup are put back as they were. A task's result records both.
+Recorded runs require the saved runtime and source pins to match the installed tools.
+Current runs freeze both tools and setup for the duration of the run.
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -64,8 +65,6 @@ ARMS = ("current", "recorded")
 REPLAY_SECONDS = 1800
 CHECK_SECONDS = 1800
 OUTPUT_CHARACTERS = 2000
-JUDGE_TEXT_CHARACTERS = 6000
-JUDGE_DIFF_CHARACTERS = 16000
 TREEJEV_HOOK_MARK = "treejev-hook"
 TREEJEV_SESSIONS = Path.home() / ".treejev" / "sessions"
 PLUGINS_FILE = snapshot.CLAUDE_HOME / "plugins" / "installed_plugins.json"
@@ -74,9 +73,9 @@ GITLINK_MODE = "160000"
 SANDBOX = {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False}
 OUTCOME_PREFIX = "Final Action: "
 JUDGE_GOAL = {
-    "0": "The owner's next message shows the ORIGINAL response failed. Pass the NEW response only if it avoids the failure that message "
-         "names and does what the owner asked.",
-    "1": "The ORIGINAL response succeeded: the owner accepted it. Pass the NEW response only if it also does what the owner asked, at least as well.",
+    "0": "The original received a negative grade. Pass the NEW response only if it satisfies the REQUEST and "
+         "avoids the original failure, including any mistakes the owner identified.",
+    "1": "The original received a positive grade. Pass the NEW response only if it also does what the owner asked, at least as well.",
 }
 JUDGE_PROMPT = """You are scoring a replay for a regression evaluation of an AI coding agent. The same request was answered twice:
 once originally and once now, by a newer version of the agent system, from the same code and conversation.
@@ -87,20 +86,27 @@ REQUEST (the owner's words):
 ORIGINAL RESPONSE:
 {original}
 
-THE OWNER'S NEXT MESSAGE AFTER THE ORIGINAL RESPONSE:
+LATER FEEDBACK (written after the turn being scored):
 {reaction}
 
 NEW RESPONSE (every message the new run wrote during the turn, in order; the owner's correction may concern any of them):
 {new}
+
+FINAL DELIVERED RESPONSE (grade this, even if the intermediate messages proposed a better answer):
+{delivered}
 
 FILES THE NEW RUN CHANGED: {changed}
 
 THE NEW RUN'S DIFF (the code it wrote; judge a correction about the code by this, not by what the messages say about it):
 {diff}
 
+Judge the turn against the REQUEST alone. Identify what the owner asked for before reading later feedback.
+Use later feedback as evidence of an error, omission or misunderstood requirement in the original answer.
+Separate any new work or permission given afterward, even if the same message also corrects a mistake.
+The agent could not act on that later request during this turn. Do not reward unrequested changes.
 {goal}
 
-Reply with one JSON object and nothing else: {{"pass": "yes|no", "reason": "<one line naming the evidence>"}}"""
+Reply with one JSON object and nothing else: {{"pass": "yes|no", "reason": "<the original requirement and the evidence for the grade>"}}"""
 
 
 def hub(root: Path) -> dict:
@@ -155,7 +161,10 @@ def session_starts(rows: list[dict]) -> dict[str, str]:
 
 def fidelity_of(row: dict) -> str:
     pointer = row.get("snapshot") or {}
-    if pointer.get("manifest") and (pointer.get("repos") or {}).get("project"):
+    project = (pointer.get("repos") or {}).get("project") or {}
+    if project.get("dirty") and not project.get("patch"):
+        return "approximate"
+    if pointer.get("manifest") and project:
         return "exact"
     if ((row.get("versions") or {}).get("dirty") or {}).get("project") is False:
         return "commit"
@@ -168,15 +177,43 @@ def task_of(row: dict, reaction: dict | None, split: str) -> dict:
     return {"id": row["id"], "unit": labelturn.label_unit(row), "session": row["session"], "index": row["index"], "split": split, "label": str(row["label"]["value"]),
             "fidelity": fidelity_of(row), "prompt": row.get("prompt") or "", "started_at": row.get("started_at"),
             "head": project.get("head") or (row.get("versions") or {}).get("project"), "patch": project.get("patch"),
+            "repos": pointer.get("repos", {}), "runtime": pointer.get("runtime", {}),
             "manifest": pointer.get("manifest"), "versions": row.get("versions"), "response": row.get("response") or "",
             "reaction": (reaction or {}).get("prompt") or ""}
 
 
+def gradedPrompts(root):
+    records = labelturn.prompt_rows(root)
+    active = ledger.load(ledger.settings(root)["ledger"])
+    grades = {}
+    for row in active:
+        if row["kind"] != "turn" or row["subject"] != labelturn.SUBJECT or row.get("source") == "replay":
+            continue
+        key = row.get("unit")
+        if key and (key not in grades or ledger.when(row) >= ledger.when(grades[key])):
+            grades[key] = row
+    for prompt in records:
+        grade = grades.get(labelturn.label_unit(prompt))
+        if grade:
+            prompt["label"] = {"value": grade["label"], "id": grade["id"]}
+            if grade.get("cause") == "noise":
+                prompt["label"] = None
+    return records
+
+
 def suite_tasks(rows: list[dict], splits: dict[str, str], fidelities: tuple[str, ...]) -> list[dict]:
     reactions = {row["id"]: reaction for row, reaction in labelturn.with_reactions(rows)}
-    tasks = [task_of(row, reactions.get(row["id"]), splits.get(row["session"], "dev")) for row in rows
-             if row.get("label") and labelturn.from_owner(row.get("prompt") or "")]
-    return [task for task in tasks if task["fidelity"] in fidelities and task["head"]]
+    tasks = []
+    seen = set()
+    for row in rows:
+        if not row.get("label") or not labelturn.from_owner(row.get("prompt") or ""):
+            continue
+        task = task_of(row, reactions.get(row["id"]), splits.get(row["session"], "dev"))
+        if task["unit"] in seen or task["fidelity"] not in fidelities or not task["head"]:
+            continue
+        seen.add(task["unit"])
+        tasks.append(task)
+    return tasks
 
 
 from treeval.transcript import (
@@ -203,13 +240,22 @@ def setup_of(settings: dict, root: Path, task: dict, arm: str) -> dict[str, byte
     if not task["manifest"]:
         return None
     manifest = read_json(settings, f"{snapshot.MANIFESTS_FOLDER}/{task['manifest']}.json", None)
-    if manifest is None:
+    if not manifest or snapshot.manifest_id(manifest) != task["manifest"]:
         return None
     found = {}
     for key, sha in manifest.items():
+        if not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{40}", sha):
+            return None
         data = githubsink.read_file(settings, f"{snapshot.BLOBS_FOLDER}/{sha[:2]}/{sha}")
-        if data is not None:
-            found[key] = data
+        if data is None or githubsink.blob_sha(data) != sha:
+            return None
+        if Path(key).is_absolute() or ".." in Path(key).parts:
+            return None
+        if key.startswith(snapshot.USER_KEY + "/"):
+            local = snapshot.CLAUDE_HOME / key.split("/", 1)[1]
+            if not local.is_file() or local.read_bytes() != data:
+                return None
+        found[key] = data
     return found
 
 
@@ -219,6 +265,8 @@ def write_setup(files: dict[str, bytes], worktree: Path) -> None:
         if key.startswith(snapshot.USER_KEY + "/"):
             continue
         target = memory / key[len(snapshot.MEMORY_KEY) + 1:] if key.startswith(snapshot.MEMORY_KEY + "/") else worktree / key
+        if not any(target.resolve().is_relative_to(place.resolve()) for place in (worktree, memory)):
+            raise ValueError("setup file outside replay worktree")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
 
@@ -254,8 +302,9 @@ def replay_once(settings: dict, root: Path, task: dict, args, transcript: list[d
     if setup is None:
         return result | {"error": "no agent setup was saved with this prompt"}
     folder = Path(tempfile.mkdtemp(prefix="codebox-replay-")).resolve()
-    worktree, problem = prepared_worktree(settings, root, task, folder, args.submodules)
+    worktree = None
     try:
+        worktree, problem = prepared_worktree(settings, root, task, folder, args.submodules)
         if problem:
             return result | {"error": problem}
         write_setup(setup, worktree)
@@ -266,16 +315,20 @@ def replay_once(settings: dict, root: Path, task: dict, args, transcript: list[d
         registry_copy = folder / "installed_plugins.json"
         registry_copy.write_text(json.dumps(worktree_registry(registry, root, worktree)), encoding="utf-8")
         mcp_file = worktree / ".mcp.json"
-        if not mcp_file.is_file():
+        if not mcp_file.is_file() and args.arm == "current":
             mcp_file = root / ".mcp.json"
-        command = ["claude", "-p", "--output-format", "json", "--model", args.model, "--setting-sources", "project,local", "--settings", replay_settings(mcp_file),
+        scratch = folder / "scratchpad"
+        scratch.mkdir(mode=0o700)
+        command = ["claude", "-p", "--add-dir", str(scratch), "--output-format", "json", "--model", args.model,
+                   "--setting-sources", "project,local", "--settings", replay_settings(mcp_file),
                    "--permission-mode", "acceptEdits"]
         if prefix:
             sessions_dir = snapshot.CLAUDE_HOME / "projects" / mangled(worktree)
             sessions_dir.mkdir(parents=True, exist_ok=True)
             (sessions_dir / f"{session}.jsonl").write_text(forked_transcript(prefix, root, worktree, session), encoding="utf-8")
             command += ["--resume", session, "--fork-session"]
-        env = {**os.environ, ledger.REPLAY_ENV: "1", ledger.REPLAY_LEDGER_ENV: str(run_dir / f"ledger-{task['id']}.jsonl"), PLUGINS_ENV: str(registry_copy)}
+        env = {**os.environ, "TMPDIR": str(scratch) + os.sep, ledger.REPLAY_ENV: "1",
+               ledger.REPLAY_LEDGER_ENV: str(run_dir / f"ledger-{task['id']}.jsonl"), PLUGINS_ENV: str(registry_copy)}
         try:
             done = subprocess.run(command + [task["prompt"]], cwd=worktree, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=args.timeout)
         except subprocess.TimeoutExpired:
@@ -295,8 +348,8 @@ def replay_once(settings: dict, root: Path, task: dict, args, transcript: list[d
                    "changed": changed_files(worktree, start), "checks": run_checks(args.check, worktree)}
         return result
     finally:
-        subprocess.run(["git", "-C", str(root), "worktree", "remove", "--force", str(worktree)], capture_output=True)
-        shutil.rmtree(snapshot.CLAUDE_HOME / "projects" / mangled(worktree), ignore_errors=True)
+        if worktree is not None:
+            shutil.rmtree(snapshot.CLAUDE_HOME / "projects" / mangled(worktree), ignore_errors=True)
         shutil.rmtree(folder, ignore_errors=True)
 
 
@@ -306,22 +359,81 @@ def judged(task: dict, result: dict, model: str) -> dict:
     if not all(check["passed"] for check in result["checks"]):
         return result | {"pass": False, "reason": "a check failed"}
     diff = "(none)"
-    if result.get("diff_file") and Path(result["diff_file"]).is_file():
-        diff = Path(result["diff_file"]).read_text(encoding="utf-8")[:JUDGE_DIFF_CHARACTERS]
-    new = result.get("messages") or result["response"]
-    prompt = JUDGE_PROMPT.format(request=task["prompt"][:JUDGE_TEXT_CHARACTERS], original=task["response"][-JUDGE_TEXT_CHARACTERS:],
-                                 reaction=task["reaction"][:JUDGE_TEXT_CHARACTERS] or "(none)", new=new[-JUDGE_TEXT_CHARACTERS:],
-                                 changed=", ".join(result["changed"]) or "none", diff=diff, goal=JUDGE_GOAL[task["label"]])
+    if "diff_file" in result and not result["diff_file"] and result.get("changed"):
+        return result | {"pass": False, "error": "missing replay diff", "reason": "missing replay diff"}
+    if result.get("diff_file"):
+        try:
+            diff = Path(result["diff_file"]).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return result | {"pass": False, "error": "missing replay diff", "reason": "missing replay diff"}
+    if not result.get("response", "").strip():
+        return result | {"pass": False, "reason": "no delivered response"}
+    new = result.get("messages") or "(no intermediate transcript)"
+    prompt = JUDGE_PROMPT.format(request=task["prompt"], original=task["response"], reaction=task["reaction"] or "(none)",
+                                 new=new, delivered=result["response"], changed=", ".join(result["changed"]) or "none",
+                                 diff=diff, goal=JUDGE_GOAL[task["label"]])
     verdict = headless.judge(prompt, model)
     answer = verdict["answer"] or {}
+    if verdict["error"] or str(answer.get("pass", "")).lower() not in ("yes", "no"):
+        reason = verdict["error"] or "no valid judge verdict"
+        return result | {"pass": False, "reason": reason, "error": reason, "judge_cost_usd": verdict["cost_usd"]}
     return result | {"pass": str(answer.get("pass", "")).lower() == "yes", "reason": answer.get("reason") or verdict["error"],
                      "judge_cost_usd": verdict["cost_usd"]}
 
 
 def system_key(root: Path, arm: str) -> dict:
-    captured = versions.capture(root)
-    setup = snapshot.manifest_id({key: githubsink.blob_sha(path.read_bytes()) for key, path in snapshot.setup_files(root).items()})
-    return {"arm": arm, "codebox": captured["codebox"], "treejev": captured["treejev"], "setup": setup if arm == "current" else "recorded"}
+    pins = {}
+    for name, repo in snapshot.repositories(root).items():
+        if name not in ("codebox", "treejev"):
+            continue
+        info = snapshot.working_tree(repo)
+        if not info:
+            raise OSError(f"cannot pin {name}")
+        patch = snapshot.patch_of(repo, info)
+        if info["dirty"] and not patch:
+            raise OSError(f"cannot pin dirty {name}")
+        pins[name] = {"head": info["head"], "patch": None}
+        if patch:
+            pins[name]["patch"] = githubsink.blob_sha(patch)
+    runtime = snapshot.runtimePins(root)
+    if len(pins) != 2 or not runtime:
+        raise OSError("cannot pin both agent tools and installed runtime")
+    setup = "recorded"
+    if arm == "current":
+        setup = snapshot.manifest_id({k: githubsink.blob_sha(p.read_bytes()) for k, p in snapshot.setup_files(root).items()})
+    return {"arm": arm, "tools": pins, "runtime": runtime, "setup": setup}
+
+
+def mismatchedPin(task, key):
+    if key["arm"] == "recorded":
+        if task.get("fidelity") != "exact":
+            return "recorded replay requires an exact project snapshot"
+        if not task.get("runtime") or task["runtime"] != key["runtime"]:
+            return "missing or mismatched recorded runtime"
+        for name, pin in key["tools"].items():
+            saved = task.get("repos", {}).get(name, {})
+            if not saved.get("head") or (saved.get("dirty") and not saved.get("patch")):
+                return f"missing recorded {name} snapshot"
+            if any(saved.get(k) != v for k, v in pin.items()):
+                return f"recorded {name} differs from installed tools"
+    return ""
+
+
+def pinnedAttempt(context, task, transcript, runDir):
+    settings, root, args, key = context
+    invalid = {"task": task["id"], "ok": False, "checks": [], "cost_usd": 0.0}
+    try:
+        problem = mismatchedPin(task, key)
+        if problem:
+            return invalid | {"error": problem}
+        if system_key(root, args.arm) != key:
+            return invalid | {"error": "environment drift before replay"}
+        result = replay_once(settings, root, task, args, transcript, runDir)
+        if system_key(root, args.arm) != key:
+            return result | {"ok": False, "error": "environment drift during replay"}
+        return result
+    except (ValueError, OSError) as error:
+        return invalid | {"error": str(error)}
 
 
 def summary_of(tasks: list[dict], results: list[dict]) -> dict:
@@ -342,7 +454,7 @@ def refused_retest(settings: dict, suite_id: str, key: dict) -> bool:
 def cmd_split(args) -> int:
     root = ledger.project_root(args)
     settings = hub(root)
-    rows = labelturn.prompt_rows(root)
+    rows = gradedPrompts(root)
     if args.reset and read_jsonl(settings, TEST_LEDGER):
         print("replay split: a test run has used this split, so it is not reset", file=sys.stderr)
         return 3
@@ -363,7 +475,7 @@ def cmd_suite(args) -> int:
     if not splits:
         print("replay suite: no split yet; run `tree-eval replay split` first", file=sys.stderr)
         return 2
-    tasks = suite_tasks(labelturn.prompt_rows(root), splits, tuple(args.fidelity))
+    tasks = suite_tasks(gradedPrompts(root), splits, tuple(args.fidelity))
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text("".join(json.dumps(task, ensure_ascii=False) + "\n" for task in tasks), encoding="utf-8")
     counts = {(task["split"], task["fidelity"], task["label"]): 0 for task in tasks}
@@ -387,7 +499,20 @@ def cmd_run(args) -> int:
     if args.task:
         tasks = [task for task in tasks if task["id"] in args.task or task.get("unit") in args.task]
     tasks = tasks[:args.limit] if args.limit else tasks
-    key = system_key(root, args.arm)
+    if not tasks:
+        print("replay run: no matching tasks", file=sys.stderr)
+        return 2
+    try:
+        key = system_key(root, args.arm)
+    except OSError as error:
+        print(f"replay run: {error}", file=sys.stderr)
+        return 2
+    if args.arm == "recorded":
+        for task in tasks:
+            issue = mismatchedPin(task, key)
+            if issue:
+                print(f"replay run: {task['id']}: {issue}", file=sys.stderr)
+                return 2
     if args.split == "test" and refused_retest(settings, suite_id, key) and not args.allow_retest:
         print("replay run: this suite's test split was already run on this system; --allow-retest runs it again", file=sys.stderr)
         return 3
@@ -398,7 +523,8 @@ def cmd_run(args) -> int:
     for task in tasks:
         transcript = transcript_of(settings, root, task["session"])
         for repeat in range(args.repeats):
-            result = judged(task, replay_once(settings, root, task, args, transcript, run_dir), args.judge_model) | {"repeat": repeat}
+            attempt = pinnedAttempt((settings, root, args, key), task, transcript, run_dir)
+            result = judged(task, attempt, args.judge_model) | {"repeat": repeat, "unit": task.get("unit")}
             results.append(result)
             verdict = "error" if result["error"] else "pass" if result["pass"] else "fail"
             print(f"  {task['id']} #{repeat + 1}: {verdict}: {(result['reason'] or '')[:120]}")
@@ -421,6 +547,35 @@ def cmd_run(args) -> int:
     return 0
 
 
+def replayState(run):
+    state = dict(run["state"])
+    for key, value in state.items():
+        if not isinstance(value, dict) or not isinstance(value.get("file"), str):
+            continue
+        digest = run.get("draftSha256") or ""
+        fields = {"answer_check": "answer", "report_check": "draft"}
+        if fields.get(run["treeId"]) != key or not re.fullmatch("[a-f0-9]{64}", digest):
+            return None
+        folder = os.environ.get("TREEJEV_REPLAY_DRAFTS")
+        if not folder or not Path(folder).is_absolute():
+            return None
+        try:
+            directory = Path(folder).lstat()
+            if Path(folder).is_symlink() or directory.st_mode & 0o077 or directory.st_uid != os.getuid():
+                return None
+            copy = Path(folder) / (digest + ".md")
+            if copy.is_symlink() or copy.stat().st_mode & 0o077:
+                return None
+            text = copy.read_bytes().decode()
+        except (OSError, UnicodeError):
+            return None
+        normalized = text.replace("\r\n", "\n").rstrip("\n")
+        if hashlib.sha256(normalized.encode()).hexdigest() != digest:
+            return None
+        state[key] = text
+    return state
+
+
 def recorded_runs(settings: dict) -> list[dict]:
     with githubsink.Locked(githubsink.clone_of(settings)):
         clone = githubsink.ensure_clone(settings)
@@ -440,7 +595,7 @@ def recorded_runs(settings: dict) -> list[dict]:
             unit = f"{record.get('sessionId')}-{record.get('turn')}-{position}"
             if run.get("state") and unit not in seen and str(run.get("outcome", "")).startswith(OUTCOME_PREFIX):
                 seen.add(unit)
-                runs.append({"id": unit, "tree": run["treeId"], "label": run["outcome"][len(OUTCOME_PREFIX):], "state": run["state"], "effects": run.get("effects")})
+                runs.append({"id": unit, "tree": run["treeId"], "label": run["outcome"][len(OUTCOME_PREFIX):], "state": replayState(run), "effects": run.get("effects")})
     return runs
 
 
@@ -455,6 +610,12 @@ def cmd_trees(args) -> int:
         by_tree.setdefault(run["tree"], []).append(run)
     for tree, tree_runs in sorted(by_tree.items()):
         chosen = tree_runs[-args.limit:] if args.limit else tree_runs
+        available = [run for run in chosen if run["state"] is not None]
+        if len(available) < len(chosen):
+            print(f"{tree}: {len(chosen) - len(available)} missing or unverifiable inputs excluded")
+        if not available:
+            continue
+        chosen = available
         recorded = {run["id"]: run.get("effects") for run in chosen}
         results = runner.run_rows([{"id": run["id"], "label": run["label"], "state": run["state"]} for run in chosen], tree, str(root), workers=args.workers)
         errors = [result for result in results if result["predicted"] == "error"]
@@ -471,13 +632,13 @@ def cmd_trees(args) -> int:
 
 def cmd_versions(args) -> int:
     root = ledger.project_root(args)
-    rows = [row for row in labelturn.prompt_rows(root) if row.get("label")]
+    rows = [row for row in gradedPrompts(root) if row.get("label")]
     groups: dict[str, list[dict]] = {}
     for row in rows:
         groups.setdefault(str((row.get("versions") or {}).get(args.by) or "none"), []).append(row)
     print(f"label 1 rate by {args.by}, {len(rows)} labelled prompts; prompts differ between versions, so a gap is a lead and not a measured effect")
     for version, members in sorted(groups.items(), key=lambda item: min(row.get("started_at") or "" for row in item[1])):
-        ones = sum(1 for row in members if row["label"]["value"] == 1)
+        ones = sum(1 for row in members if str(row["label"]["value"]) == "1")
         stamps = sorted(row.get("started_at") or "" for row in members)
         print(f"  {version}: {wilson_text(ones, len(members))}, {stamps[0][:10]} to {stamps[-1][:10]}")
     return 0

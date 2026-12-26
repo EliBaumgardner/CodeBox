@@ -35,6 +35,12 @@ class PathCheckTest(unittest.TestCase):
     def test_wrong_folder_is_reported(self):
         self.assertEqual(len(self.problems("`Editor/Bars/MenuArea.cpp:2`")), 1)
 
+    def test_a_module_unit_is_a_path_like_any_source_file(self):
+        (self.root / "Source" / "Editor" / "Menus" / "MenuPanel.cppm").write_text("a\nb\n")
+        self.assertEqual(self.problems("see `Source/Editor/Menus/MenuPanel.cppm:2` and `MenuPanel.cppm:1`"), [])
+        self.assertEqual(len(self.problems("see `Editor/Bars/MenuPanel.cppm:1`")), 1)
+        self.assertEqual(len(self.problems("see `Source/Editor/Menus/MenuPanel.cppm:9`")), 1)
+
     def test_line_past_the_end_is_reported(self):
         found = self.problems("`MenuArea.cpp:2-9`")
         self.assertEqual(len(found), 1)

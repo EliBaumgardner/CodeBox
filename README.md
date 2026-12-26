@@ -92,7 +92,7 @@ The agent can only follow rules it has read, so CodeBox puts the rules in front 
 
 - `refactor-gate.sh` stops an `Edit` or `Write` that moves an existing function body into a new function by hand, or that deletes a definition while call sites remain. Both are jobs for `encap` and `decap`. `base-declares.py` lets it tell an inlined function apart from one pulled up into a base class, where the remaining calls still resolve.
 - `edit-tools-check.py` stops shell commands that write into the source tree by hand (a Python or Perl script, `sed -i`, a redirect, a copy). The edit then goes through `refactor.edit` or the Edit tool, where the checks and undo history apply.
-- When an approved plan hands a step to another agent, `delegate-gate.py` holds Claude's own edits to that step's files until the step has run or been declined, and `delegate-guard.sh` keeps the delegated agent out of the test folder.
+- When an approved plan hands a step to another agent, `delegate-gate.py` holds Claude's own edits to that step's files until the step has run or been declined, and `delegate-guard.sh` keeps the delegated agent out of the test folder and, while its run is alive, keeps Claude out of the source and test folders the run compares, since the run takes every difference there as its writer's.
 - `detach-check.py` stops a worker runner from being started with a trailing `&`, so the harness hears about the run when it finishes rather than when it starts.
 
 ### After an edit

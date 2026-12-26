@@ -12,14 +12,14 @@ Arguments: `$ARGUMENTS`
 
 ## 0. The switch
 
-When the arguments are `on`, `off` or `status`, run `"${CLAUDE_PLUGIN_ROOT}/bin/tree-eval" realign <argument>` from the project root (no argument for `status`), report its one line, and stop: nothing below runs. The switch is `[evals] realign` in `.claude/research.local.toml`, so it is per machine and takes effect on the next prompt with no restart. While it is off, the prompt-time label ask (`label-turn ask`), the Stop-time label check (`label-turn check`), the Stop's realign hold (`tree-eval ledger state`) and the "failures unaligned" part of the Stop line are silent. Ledger rows already filed stay, and `/realign` with any other argument still runs the steps below by hand.
+When the arguments are `on`, `off` or `status`, run `"${CLAUDE_PLUGIN_ROOT}/bin/tree-eval" realign <argument>` from the project root (no argument for `status`), report its one line, and stop: nothing below runs. The switch is `[evals] realign` in `.claude/research.local.toml`, so it is per machine and takes effect on the next prompt with no restart. Switching realignment off disables automatic repair prompts. Turn grading stays enabled independently. Set `grading = false` under `[evals]` to silence both `label-turn ask` and `label-turn check`. Replays always suppress those prompts. Ledger rows already filed stay, and `/realign` with any other argument still runs the steps below by hand.
 
 ## 1. Collect the failures
 
 - `tree-eval ledger failures --unaligned [--subject <prefix>]` lists them: row id, subject (`analyst:`, `worker:`, `builder:`, `coordinator:`, `orchestrator:`), kind, label, severity, cause and where.
 - An `orchestrator:claude` `turn` row labelled 0 is Claude's own failure on an owner's prompt, filed by `label-turn file` with a cause and a note. Its evidence is the note, the owner's next message and the turn's record: the prompt row in the session-data hub (`per-prompt/by-session/<session>.jsonl`, row id `<session>-<index>`) and the turn record under `treejev-turn-records/`, which keeps each tree's path, state and effects. Diagnose it as a system failure first: a tree that routed the prompt wrong, an instruction that never reached Claude, a gate that held too late, a missing tool. Only when the system gave the right route and instructions is the change in what Claude is told (a directive, a rule, a skill step). A turn cut by the owner, a usage limit or a compaction is noise and is waived.
-- `tree-eval align status` lists earlier alignments. A failure whose subject and cause match an alignment already made is a **recurrence**: that change did not hold.
-- Group the failures by subject and cause. One alignment answers one group; never one per row.
+- `tree-eval align status` lists earlier alignments. Check the subject, original failure key and recorded exposure before calling a later failure a recurrence.
+- Group the failures by subject, cause and specific failure mechanism. One alignment answers one group; never one per row.
 
 ## 2. Diagnose
 
@@ -50,9 +50,9 @@ The change goes into what the worker reads or runs, never into a list of its pas
 
 ## 4. Open the alignment
 
-`tree-eval align open --subject <s> --failures <ids or all> --cause <cause> --change "<what changed, in a few short sentences, one point to a sentence>" --files <changed files, comma-separated> --replay "<how the failing case is replayed>"`
+`tree-eval align open --subject <s> --failures <ids or all> --cause <cause> --mechanism <exposure> --finding <failure-key> --change "<what changed, in a few short sentences, one point to a sentence>" --files <changed files, comma-separated> --replay "<how the failing case is replayed>"`
 
-It records the worker's rate before the change as the baseline. `--failures all` takes every unaligned failure of that subject and cause.
+Choose a stable exposure such as `tree:answer_check` or `step:reply-paths` and a specific failure key such as `bad-revision-citation`. Group only failures of this mechanism. Use explicit row ids when one cause covers more than one mechanism. Turn grades capture the original start time and executed trees and steps from the matching history record. Use `label-turn file ... --finding <failure-key>` on a matching failure. For other measured work supply `--started-at <RFC3339> --exposure <exposure>` on `ledger add` from the actual execution log. Omit uncertain exposure. Missing evidence cannot support an online comparison.
 
 ## 5. Replay the failing case
 
@@ -61,19 +61,19 @@ The replay runs the changed system on the same input that failed, at the same co
 - **Analysis agent or a research subagent:** rerun it on the failed claims' part of the Subject, through `/codebox:analyst` or the same worker type, with the changed brief, at the commit the review was made at (a scratch worktree), and check each failed claim's area.
 - **Builder:** rerun `delegate-step.sh` on the same brief in a scratch copy at the run's starting commit, with `cmake-build-debug/` excluded in `.git/info/exclude` and nothing installed, and review the result as `/implement` does.
 - **Coordinator:** re-review the overturned claim with the changed review method.
-- **The orchestrator on an owner's prompt** (a `turn` row labelled 0, or a change to the flow, a tree, a rule or a skill meant to fix one): build a suite with `tree-eval replay suite`, and replay the failing prompt and a few prompts the same change could reach with `tree-eval replay run --split dev --arm current --task <unit>`, once per `--task` (the failure row's `unit`, `turn-<session>-<turn>`, or a prompt row id), which puts back the commit, the uncommitted work and the conversation the prompt arrived with. Use only `dev` tasks: if the failing prompt's session is in `test`, say so and judge the change on the online rows alone. The `test` split is run once per change, with `--final`, after the change is settled, and its result is never used to shape the change, so a change that fixes the failing prompt by breaking others shows up there. A tree-only change is replayed first with `tree-eval replay trees --tree <id>`, which reruns the tree on the states its past runs recorded.
+- **The orchestrator on an owner's prompt** (a `turn` row labelled 0, or a change to the flow, a tree, a rule or a skill meant to fix one): build a suite with `tree-eval replay suite`, and replay the failing prompt and a few prompts the same change could reach with `tree-eval replay run --split dev --arm current --task <unit>`, once per `--task` (the failure row's `unit`, `turn-<session>-<turn>`, or a prompt row id), which puts back the commit, the uncommitted work and the conversation the prompt arrived with. Use only `dev` tasks: if the failing prompt's session is in `test`, preserve it and leave the repair unconfirmed. The `test` split is run once per change, with `--final`, after the change is settled, and its result is never used to shape the change, so a change that fixes the failing prompt by breaking others shows up there. A tree-only change is replayed first with `tree-eval replay trees --tree <id>`, which reruns the tree on the states its past runs recorded.
 
-Record each targeted failure: `tree-eval align replay <alignment> <failure id> fixed|repeated`. Then replay at least one case the worker already got right, recording it as `held` or `broke` with its row id, so a change that fixes one failure by breaking what worked shows up as a regression.
+Use `tree-eval align replay <alignment> <row-id> fixed --evidence <results.jsonl>` for each repaired case. Replay an independent previously successful case of the same subject, then use its original row id and `held --evidence <results.jsonl>`. Keep original and protected cases distinct. Use `repeated` or `broke` for failures. Never write a positive result by hand.
+
+The replay runner emits a JSON line per attempt with `unit`, `pass` and `error`. For other workers use the corresponding verification output with the original row id or unit. All attempts for the unit in that file must pass without errors. Keep the file with the run. The ledger records its path and SHA-256. Missing evidence leaves the repair unconfirmed.
+
+Recorded runs require the original project snapshot, setup and matching tool revisions, patches and installed runtime. Current runs check their pinned environment before and after each attempt. Do not substitute a current run for a recorded comparison. A historical draft path alone is unverifiable. Optional local draft retention uses `TREEJEV_REPLAY_DRAFTS` set to an absolute private directory outside the repository in both processes. Sensitive matches are omitted. Restrict retention to material suitable for local storage.
 
 If any replay is `repeated` or `broke`, the change failed: revert it, record `tree-eval align revert <alignment> --note "<why>"`, and go back to step 2 with what the replay showed.
 
 ## 6. Re-evaluation
 
-Once every targeted failure replays `fixed`, the alignment waits on the worker's next rows. `tree-eval align status` compares them with the baseline once there are `min_n` (under `[evals]` in `.claude/research.toml`) and reports:
-- **improved**: the new rate's 95% interval lies above the baseline rate
-- **unchanged**: the two cannot be told apart yet
-- **regressed**: the new rate's interval lies below the baseline: realign again or revert
-- **recurred**: a failure of the same cause since the change
+After every target is verified and at least one protected success holds, compare the first `min_n` distinct later observations of the same subject and exposure against the scoped baseline. Use the time the request started. Noise, missing times and replay grades are excluded. Both samples need at least `min_n` observations. A 95% Wilson interval entirely above or below the baseline interval gives `improved` or `regressed`. Overlap or missing comparison evidence gives `inconclusive`. A recurrence requires a matching failure key. Treat these as monitoring results. Use independent paired tests for promotion decisions.
 
 The Stop line shows alignments still under evaluation, and any that regressed or failed replay.
 

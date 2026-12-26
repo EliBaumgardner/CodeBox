@@ -7,7 +7,7 @@ import sys
 
 from functools import partial
 
-from ..workspace import ROOT, Refusal, read, source_files
+from ..workspace import Refusal, beside, declares, implements, read, source_files
 from ..reading.cxx_scan import (DECLARATION_WORDS, TRAILING_QUALIFIERS, parse_declarations,
                        scan_functions, scan_members)
 from ..reading.cxx_text import KEYWORDS, identifiers, mask, match_brace, mutated
@@ -103,16 +103,18 @@ class Repeat:
 
 
 def scoped_files(files):
-    """The scoped files and the header beside each scoped .cpp.
+    """The scoped files and the declaring file beside each scoped implementing file.
 
     What a class declares is written in the header, so a scope naming .cpp files alone would
     answer nothing about access, constness or member types without the headers beside them."""
-    beside = []
+    extra = []
     for rel in files:
-        header = re.sub(r"\.cpp$", ".h", rel)
-        if header != rel and header not in files and os.path.exists(os.path.join(ROOT, header)):
-            beside.append(header)
-    return files + beside
+        if not implements(rel):
+            continue
+        for other in beside(rel):
+            if other not in files and other not in extra:
+                extra.append(other)
+    return files + extra
 
 
 def function_subjects(files):
@@ -201,7 +203,7 @@ class Scope:
         self.functions = functions_by_file(self.files)
         self.access = scan_members(self.files)
         self.const_names = const_member_functions(self.functions)
-        self.headers = {rel: mask(read(rel)) for rel in self.files if rel.endswith(".h")}
+        self.headers = {rel: mask(read(rel)) for rel in self.files if declares(rel)}
         self.barred = const_barred_names(self.headers)
         self.declares = class_declarations(self.headers)
         self.declared = {}

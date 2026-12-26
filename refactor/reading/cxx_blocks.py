@@ -40,6 +40,8 @@ def opens_lambda(masked, brace):
                 if depth == 0:
                     before = before[:i].rstrip()
                     break
+    if re.search(r"\boperator\s*\[\s*\]$", before):
+        return False
     return before.endswith("]")
 
 

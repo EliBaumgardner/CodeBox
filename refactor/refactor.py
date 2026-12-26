@@ -115,6 +115,23 @@ def _run_reporting(opts):
 
 
 def main():
+    if sys.argv[1:2] == ["layers"]:
+        from pathlib import Path
+        import subprocess
+        from refactor.workspace import ROOT
+        candidates = [Path(ROOT) / "External" / "JuceKit" / "Tools" / "CheckLayers.py",
+                      Path(ROOT) / "CMake" / "CheckLayers.py",
+                      Path(ROOT) / "cmake" / "CheckLayers.py"]
+        found = [candidate for candidate in candidates if candidate.is_file()]
+        arguments = sys.argv[2:]
+        if not found:
+            return 3
+        if arguments == ["--locate"]:
+            print(found[0])
+            return 0
+        if "--root" not in arguments:
+            arguments = [*arguments, "--root", str(ROOT)]
+        return subprocess.call([sys.executable, str(found[0]), *arguments])
     ap, sub, ex = build_parser()
     argv = reorder_subcommand_args(ap, sys.argv[1:])
     opts = ap.parse_args(argv)
@@ -124,6 +141,9 @@ def main():
     elif getattr(opts, "color", None):
         colors.set_color_mode(opts.color)
 
+    if opts.cmd == "move":
+        from refactor.editing.move import run
+        return run(opts)
     if opts.cmd == "help":
         return cmd_help(sub, opts.topic, __file__)
     if opts.cmd == "init":

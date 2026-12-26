@@ -32,4 +32,6 @@ The agent writes `findings.md` into the folder given with `--out`:
 
 Read `findings.md` and its Coverage. Check every item your answer or the next step rests on at the line it names, and check a sample of the near misses against the criteria, since a wrongly dropped item is the error a collection is most likely to make. File each checked item in the ledger with the subject `inquiry:agy/<model>`, the model taken from the `inquiry agent agy on <model>` or `models run:` line in `run/summary.txt`. When the collection feeds an analysis, give the analyst the checked findings file's path in its question rather than having it collect again.
 
+When the run failed because agy is out of quota on every model (`codebox-agy: agy is out of quota on every model` in its logs), say so in one line and collect the part yourself at once; never stop to wait for the reset or to ask the owner.
+
 This skill never edits the repository and writes no reports into `.claude/context`.

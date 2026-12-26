@@ -17,8 +17,8 @@ not reformatted."""
 import os
 import re
 
-from ..workspace import ROOT, SOURCES, Refusal, read, source_files
-from ..reading.cxx_ast import cindex, unit_arguments
+from ..workspace import ROOT, SOURCES, Refusal, beside, declares, implements, read, source_files
+from ..reading.cxx_ast import cindex, loads_modules, unit_arguments
 
 
 class Member:
@@ -43,8 +43,22 @@ class OwnerFacts:
         self.free = False
 
 
+MODULE_PREAMBLE = re.compile(r'\s*(?:export\s+)?(?:module|import)(?:\s+[\w.:]+|\s*:\s*[\w.]+|\s*"[^"]*"|\s*<[^>]*>)?\s*;')
+
+
+def module_preamble(lines):
+    """The last line of a module unit's preamble - its module line and its imports, which the
+    language keeps above every declaration - or 0 in a file with none. Those lines stay at the
+    head of the file with its includes; nothing is ordered past them."""
+    last = 0
+    for number, line in enumerate(lines, 1):
+        if MODULE_PREAMBLE.match(line):
+            last = number
+    return last
+
+
 class Unit:
-    """A run of top-level lines in a .cpp: one definition, or adjacent declarations with no blank
+    """A run of top-level lines in an implementing file: one definition, or adjacent declarations with no blank
     line between them, which move together."""
 
     def __init__(self, start, end):
@@ -57,11 +71,13 @@ class Unit:
 
 
 def parse(rel):
-    """The translation unit of one .cpp, refused when clang could not read it, since an unresolved
-    call would silently drop a helper's user and misplace it."""
+    """The translation unit of one implementing file, refused when clang could not read it, since
+    an unresolved call would silently drop a helper's user and misplace it."""
     ci = cindex()
-    args, _ = unit_arguments(rel)
-    tu = ci.Index.create().parse(os.path.join(ROOT, rel), args=args + ["-fdelayed-template-parsing"])
+    args, unit = unit_arguments(rel)
+    if not loads_modules(args):
+        args = args + ["-fdelayed-template-parsing"]
+    tu = ci.Index.create().parse(unit, args=args)
     for diagnostic in tu.diagnostics:
         if diagnostic.severity >= ci.Diagnostic.Error:
             raise Refusal("clang cannot parse %s, so its calls cannot be read: %s"
@@ -82,7 +98,7 @@ def class_kinds():
 
 
 def in_file(cursor, path):
-    where = cursor.extent.start.file
+    where = cursor.location.file
     return where is not None and os.path.realpath(where.name) == path
 
 
@@ -119,7 +135,7 @@ def references(cursor):
 def class_facts(owner, path_owner):
     """The member functions a class declares, in declaration order, with their access sections."""
     ci = cindex()
-    facts = OwnerFacts(owner.get_usr(), owner.spelling, relative(owner.extent.start.file.name))
+    facts = OwnerFacts(owner.get_usr(), owner.spelling, relative(owner.location.file.name))
     access = "private"
     if owner.kind == ci.CursorKind.STRUCT_DECL:
         access = "public"
@@ -144,7 +160,7 @@ def expanded_from_macro(cursor, lines):
 
 class Scan:
     """What every parsed translation unit says: the classes whose members are defined out of line
-    and the top-level layout of each .cpp."""
+    and the top-level layout of each implementing file."""
 
     def __init__(self):
         self.owners = {}
@@ -154,7 +170,9 @@ class Scan:
         ci = cindex()
         tu = parse(rel)
         path = os.path.realpath(os.path.join(ROOT, rel))
-        cursors = [c for c in tu.cursor.get_children() if in_file(c, path)]
+        preamble = module_preamble(read(rel).split("\n"))
+        cursors = [c for c in tu.cursor.get_children()
+                   if in_file(c, path) and c.extent.start.line > preamble]
         units = []
         for cursor in cursors:
             start, end = cursor.extent.start.line, cursor.extent.end.line
@@ -194,13 +212,13 @@ class Scan:
                 key = definition.get_usr()
                 if key not in self.owners:
                     self.owners[key] = class_facts(definition,
-                                                   os.path.realpath(definition.extent.start.file.name))
+                                                   os.path.realpath(definition.location.file.name))
                 unit.owner = unit.owner or key
                 unit.members.append(function.get_usr())
                 continue
             canonical = function.canonical
-            declared_elsewhere = canonical.extent.start.file is not None and \
-                os.path.realpath(canonical.extent.start.file.name) != os.path.realpath(
+            declared_elsewhere = canonical.location.file is not None and \
+                os.path.realpath(canonical.location.file.name) != os.path.realpath(
                     os.path.join(ROOT, rel))
             if function.linkage == ci.LinkageKind.EXTERNAL and declared_elsewhere:
                 key = "free:" + rel
@@ -226,7 +244,7 @@ def owner_order(facts):
 
 
 def ordered_source(rel, text, scan, orders):
-    """The .cpp with its definitions in header order and its helpers above their first users."""
+    """The implementing file with its definitions in header order and its helpers above their first users."""
     lines = text.split("\n")
     units = scan.units[rel]
     if not units:
@@ -339,14 +357,16 @@ def attaches_below(line):
 
 
 def planned_edits(scope):
-    """{path: new text} for every .cpp in scope, and the files that could not be ordered."""
-    cpps = sorted(rel for rel in scope if rel.endswith(".cpp"))
+    """{path: new text} for every implementing file in scope, and the files that could not be
+    ordered. A declaring file in scope stands for the implementing files beside it."""
+    cpps = [rel for rel in scope if implements(rel)]
     for rel in scope:
-        if rel.endswith(".h") and os.path.exists(os.path.join(ROOT, rel[:-2] + ".cpp")):
-            cpps.append(rel[:-2] + ".cpp")
+        if declares(rel):
+            cpps += beside(rel)
     cpps = sorted(set(cpps))
     if not cpps:
-        raise Refusal("nothing in scope is a .cpp under %s/" % SOURCES)
+        raise Refusal("nothing in scope implements a class under %s/ - name a source file, or the "
+                      "declaring file beside one" % SOURCES)
 
     scan = Scan()
     for rel in cpps:

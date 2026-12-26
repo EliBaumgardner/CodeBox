@@ -55,6 +55,21 @@ class WorkingTree(unittest.TestCase):
 
 
 class Setup(unittest.TestCase):
+    def testRuntimeIdentifiesInstalledFilesAndBundle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for directory in ["plugins", "dist", ".treejev/bin", ".claude-plugin"]:
+                (root / directory).mkdir(parents=True)
+            entry = {"scope": "project", "projectPath": temp, "installPath": temp}
+            (root / "plugins/installed_plugins.json").write_text(json.dumps({"plugins": {"codebox@codebox": [entry]}}))
+            for name in ["settings.json", "dist/cli.js", ".treejev/bin/treejev-hook", ".claude-plugin/plugin.json"]:
+                (root / name).write_text("v1")
+            with mock.patch.object(snapshot, "CLAUDE_HOME", root), mock.patch.object(Path, "home", return_value=root), \
+                    mock.patch.object(snapshot.versions, "treejev_repo", return_value=root):
+                original = snapshot.runtimePins(root)
+                (root / "dist/cli.js").write_text("v2")
+                self.assertNotEqual(original["bundle"], snapshot.runtimePins(root)["bundle"])
+
     def test_manifest_names_every_setup_file_by_its_blob_id_and_the_blobs_read_back(self):
         root = make_repo()
         home = Path(tempfile.mkdtemp(prefix="snapshot-home-"))

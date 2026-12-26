@@ -122,6 +122,10 @@ differing_files() {
     (cd "$suite_root" && git ls-files -co --exclude-standard) | while IFS= read -r file; do
         top="${file%%/*}"
         [ -d "$1/$top" ] || continue
+        if [ ! -e "$suite_root/$file" ]; then
+            [ -e "$1/$file" ] && printf '%s\n' "$file"
+            continue
+        fi
         cmp -s "$suite_root/$file" "$1/$file" || printf '%s\n' "$file"
     done
 }

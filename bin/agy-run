@@ -3,6 +3,7 @@ set -uo pipefail
 
 if [ $# -lt 2 ]; then
     echo "usage: agy-run <model> <fallback model; empty means gemini-4-hydrogen-high> <agy arguments...>" >&2
+    echo "exit 75: every model is out of quota; the last line says until when and that Claude does the work itself" >&2
     exit 2
 fi
 preferred="$1"
@@ -44,25 +45,59 @@ run_agy() {
 output="$(mktemp "${TMPDIR:-/tmp}/agy-run.XXXXXX")"
 trap 'rm -f "$output"' EXIT
 
+record_block() {
+    local until_epoch=$(( $(date +%s) + $(reset_seconds "$output") ))
+    printf '%s\t%s\n' "$1" "$until_epoch" >> "$quota_file"
+    echo "$until_epoch"
+}
+
+exhausted() {
+    local preferred_until fallback_until earliest
+    preferred_until="$(blocked_until "$preferred")"
+    fallback_until="$(blocked_until "$fallback")"
+    earliest="$preferred_until"
+    if [ "$fallback_until" -lt "$earliest" ]; then
+        earliest="$fallback_until"
+    fi
+    echo "codebox-agy: agy is out of quota on every model until $(date -r "$earliest" '+%Y-%m-%d %H:%M'); Claude does this work itself now"
+    exit 75
+}
+
+has_fallback=0
+if [ -n "$fallback" ] && [ "$fallback" != "$preferred" ]; then
+    has_fallback=1
+fi
+
 now="$(date +%s)"
-until_epoch="$(blocked_until "$preferred")"
 model="$preferred"
-if [ -n "$fallback" ] && [ "$fallback" != "$preferred" ] && [ "$until_epoch" -gt "$now" ]; then
+if [ "$(blocked_until "$preferred")" -gt "$now" ]; then
+    if [ "$has_fallback" -eq 0 ] || [ "$(blocked_until "$fallback")" -gt "$now" ]; then
+        exhausted
+    fi
     model="$fallback"
-    echo "codebox-agy: $preferred is out of quota until $(date -r "$until_epoch" '+%H:%M'); using $fallback"
+    echo "codebox-agy: $preferred is out of quota until $(date -r "$(blocked_until "$preferred")" '+%H:%M'); using $fallback"
 fi
 
 run_agy "$model" "$@"
 status=$?
 
-if [ "$status" -ne 0 ] && [ "$model" = "$preferred" ] && [ -n "$fallback" ] && [ "$fallback" != "$preferred" ] \
+if [ "$status" -ne 0 ] && [ "$model" = "$preferred" ] && [ "$has_fallback" -eq 1 ] \
     && grep -qE 'RESOURCE_EXHAUSTED|quota reached|not recognized as a known model' "$output"; then
-    wait_seconds="$(reset_seconds "$output")"
-    until_epoch=$(( $(date +%s) + wait_seconds ))
-    printf '%s\t%s\n' "$preferred" "$until_epoch" >> "$quota_file"
+    until_epoch="$(record_block "$preferred")"
     echo "codebox-agy: $preferred is out of quota or not offered until $(date -r "$until_epoch" '+%H:%M'); running the whole prompt again on $fallback"
-    run_agy "$fallback" "$@"
+    if [ "$(blocked_until "$fallback")" -gt "$(date +%s)" ]; then
+        exhausted
+    fi
+    model="$fallback"
+    run_agy "$model" "$@"
     status=$?
+fi
+
+if [ "$status" -ne 0 ] && grep -qE 'RESOURCE_EXHAUSTED|quota reached' "$output"; then
+    record_block "$model" > /dev/null
+    if [ "$has_fallback" -eq 0 ] || [ "$model" = "$fallback" ] || [ "$(blocked_until "$fallback")" -gt "$(date +%s)" ]; then
+        exhausted
+    fi
 fi
 
 exit "$status"

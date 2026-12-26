@@ -8,21 +8,34 @@ project - else `CLAUDE_PROJECT_DIR`, else the working directory. The file names 
 source tree, its build and the gate scripts the edits are passed through; every setting it leaves
 out takes the default below. A project with no file gets its source tree guessed: the first of
 `Source`, `src` and a folder named after the project that exists. A `refactor.local.toml` beside
-it, kept out of git, overrides it key by key with what belongs to one person or one machine."""
+it, kept out of git, overrides it key by key with what belongs to one person or one machine.
+
+Which files are C++ is decided here and nowhere else. A file is C++ when its suffix is one of the
+three lists below, each of which a project extends under `[files]`. What part a file plays is read
+from the file where the file says it: a module unit declares when its module line names an
+interface or a partition and implements when it names the module alone, whatever its suffix. A
+file with no module line goes by its suffix."""
 
 from dataclasses import dataclass
 import os
+import re
 import subprocess
 
 from codebox_core.config import load_layered_toml, overlay
+from codebox_core.cxx_files import (HEADER_SUFFIXES, KINDS, MODULE_SUFFIXES, SOURCE_SUFFIXES, all_suffixes, kind_suffixes,
+                                    module_part)
 
 TOOL = os.path.dirname(os.path.abspath(__file__))
 
 CONFIG_NAMES = (os.path.join(".claude", "refactor.toml"), ".refactor.toml")
 
+module_parts = {}
+
 DEFAULTS = {
+    "files": {"headers": [], "modules": [], "sources": []},
     "sources": "Source",
     "edit_roots": ["Source", "Tests"],
+    "include_roots": [],
     "build_dir": "cmake-build-debug",
     "build_trees": ["cmake-build-debug", "cmake-build-release"],
     "build_target": "",
@@ -96,6 +109,7 @@ class Workspace:
     build_trees: tuple[str, ...]
     gates: str
     gated_roots: tuple[str, ...] = ()
+    include_roots: tuple[str, ...] = ()
 
     @classmethod
     def from_root(cls, root, config_file=None):
@@ -123,6 +137,7 @@ class Workspace:
             build_trees=tuple(config["build_trees"]),
             gates=gates,
             gated_roots=tuple(config.get("gates", {}).get("roots", [config["sources"]])),
+            include_roots=tuple(config["include_roots"] or [config["sources"]]),
         )
 
     @classmethod
@@ -165,6 +180,70 @@ class Workspace:
         with open(os.path.join(self.root, rel), "w") as fh:
             fh.write(text)
 
+    def suffixes(self, kind):
+        """The suffixes of one kind - headers, modules or sources - with the project's own added."""
+        return kind_suffixes(kind, self.config)
+
+    def cxx_suffixes(self):
+        """Every suffix a C++ file may carry here, headers first, then module units, then sources."""
+        return all_suffixes(self.config)
+
+    def is_cxx(self, rel):
+        return os.path.splitext(rel)[1] in self.cxx_suffixes()
+
+    def module_part(self, rel):
+        """What the file's module line says it is: "interface" for an exported module or any
+        partition, "implementation" for a unit of the module alone, None when the file has no
+        module line or cannot be read."""
+        path = os.path.join(self.root, rel)
+        try:
+            stamp = os.stat(path).st_mtime_ns
+        except OSError:
+            return None
+        known = module_parts.get(path)
+        if known is not None and known[0] == stamp:
+            return known[1]
+        part = None
+        try:
+            with open(path, "r", errors="replace") as fh:
+                part = module_part(fh.read())
+        except OSError:
+            pass
+        module_parts[path] = (stamp, part)
+        return part
+
+    def declares(self, rel):
+        suffix = os.path.splitext(rel)[1]
+        if suffix in self.suffixes("headers"):
+            return True
+        if not self.is_cxx(rel):
+            return False
+        part = self.module_part(rel)
+        if part is None:
+            return suffix in self.suffixes("modules")
+        return part == "interface"
+
+    def implements(self, rel):
+        return self.is_cxx(rel) and not self.declares(rel)
+
+    def beside(self, rel):
+        """The files of the other part that share the file's folder and name: for a file that
+        implements, the files that declare, and the other way round."""
+        folder = os.path.dirname(rel)
+        stem = os.path.splitext(rel)[0]
+        wanted = not self.declares(rel)
+        found = []
+        try:
+            names = sorted(os.listdir(os.path.join(self.root, folder)))
+        except OSError:
+            return found
+        for name in names:
+            other = os.path.join(folder, name)
+            if other != rel and os.path.splitext(other)[0] == stem and self.is_cxx(other) \
+                    and self.declares(other) == wanted:
+                found.append(other)
+        return found
+
     def source_files(self):
         return self.files_under((self.sources,))
 
@@ -179,7 +258,7 @@ class Workspace:
         for folder in folders:
             for base, _, names in os.walk(os.path.join(self.root, folder)):
                 for nm in names:
-                    if nm.endswith((".cpp", ".h")):
+                    if self.is_cxx(nm):
                         found.append(os.path.relpath(os.path.join(base, nm), self.root))
         return sorted(found)
 
@@ -221,13 +300,41 @@ def write(rel, text):
     return DEFAULT_WORKSPACE.write(rel, text)
 
 
+def is_cxx(rel):
+    """Whether the path names a C++ file: a header, a module unit or a source file, by the
+    suffixes this module lists and the ones the project adds under [files]."""
+    return DEFAULT_WORKSPACE.is_cxx(rel)
+
+
+def declares(rel):
+    """Whether other files take their declarations from this one: a header, or a module unit whose
+    module line names an interface or a partition."""
+    return DEFAULT_WORKSPACE.declares(rel)
+
+
+def implements(rel):
+    """Whether the file is a C++ file that defines what another file declares: a source file, or
+    a module unit whose module line names the module alone."""
+    return DEFAULT_WORKSPACE.implements(rel)
+
+
+def beside(rel):
+    """The files of the other part with the file's folder and name: Foo.h or Foo.cppm for Foo.cpp."""
+    return DEFAULT_WORKSPACE.beside(rel)
+
+
+def cxx_suffixes():
+    """Every suffix a C++ file may carry here, headers first, then module units, then sources."""
+    return DEFAULT_WORKSPACE.cxx_suffixes()
+
+
 def source_files():
-    """Every .cpp and .h under the project's source tree, as paths relative to the project root."""
+    """Every C++ file under the project's source tree, as paths relative to the project root."""
     return DEFAULT_WORKSPACE.source_files()
 
 
 def gated_files():
-    """Every .cpp and .h under the folders the design-rule gates check: `roots` under [gates],
+    """Every C++ file under the folders the design-rule gates check: `roots` under [gates],
     else the source tree alone."""
     return DEFAULT_WORKSPACE.gated_files()
 

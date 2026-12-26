@@ -12,7 +12,7 @@ fi
 
 [ -d "$dir" ] || exit 0
 
-files=$(find "$dir" -type f \( -name '*.cpp' -o -name '*.h' -o -name '*.py' \) | wc -l | tr -d ' ')
-lines=$(find "$dir" -type f \( -name '*.cpp' -o -name '*.h' -o -name '*.py' \) -exec cat {} + | wc -l | tr -d ' ')
+files=$(find "$dir" -type f \( "${cxx_name_tests[@]}" -o -name '*.py' \) | wc -l | tr -d ' ')
+lines=$(find "$dir" -type f \( "${cxx_name_tests[@]}" -o -name '*.py' \) -exec cat {} + | wc -l | tr -d ' ')
 
 printf '{"systemMessage":"%s/: %s lines across %s files","suppressOutput":true}\n' "$sources" "$lines" "$files"

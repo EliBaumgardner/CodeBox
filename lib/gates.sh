@@ -20,6 +20,7 @@ kept_small_classes=""
 pointer_level="owning"
 disabled_rules=""
 project_unchecked=""
+layer_check="no"
 project_checks=""
 deep_trigger="-deep"
 context_files="6"
@@ -29,11 +30,14 @@ max_helper_parameters="4"
 decompose_lines="40"
 small_change_files="3"
 small_change_lines="40"
+header_suffixes=".h"
+module_suffixes=".cppm"
+source_suffixes=".cpp"
 
 eval "$(PYTHONPATH="$plugin_root" python3 - <<'PY' 2>/dev/null
 import os
 import shlex
-from refactor.workspace import CONFIG, CONFIG_NAMES, ROOT, load_config
+from refactor.workspace import CONFIG, CONFIG_NAMES, DEFAULT_WORKSPACE, ROOT, load_config
 
 gates = CONFIG.get("gates")
 gates_root = ROOT
@@ -66,6 +70,9 @@ values = {
     "decompose_lines": str(readability.get("decompose_lines", 40)),
     "small_change_files": str(change_size.get("small_files", 3)),
     "small_change_lines": str(change_size.get("small_lines", 40)),
+    "header_suffixes": " ".join(DEFAULT_WORKSPACE.suffixes("headers")),
+    "module_suffixes": " ".join(DEFAULT_WORKSPACE.suffixes("modules")),
+    "source_suffixes": " ".join(DEFAULT_WORKSPACE.suffixes("sources")),
     "sources": CONFIG["sources"],
     "gated_roots": " ".join(gates.get("roots", [CONFIG["sources"]])),
     "build_target": CONFIG["build_target"],
@@ -79,6 +86,7 @@ values = {
     "pointer_level": gates.get("pointer_level", "owning"),
     "disabled_rules": "\n".join(gates.get("disabled_rules", [])),
     "project_unchecked": "\n".join(gates.get("unchecked", [])),
+    "layer_check": "yes" if gates.get("layer_check") else "no",
     "project_checks": "\n".join(
         "\x1f".join([check["rule"], check.get("label", check["rule"]), check.get("paths", ""),
                    str(int(check.get("in_functions", False))), check.get("skip_functions", ""),
@@ -112,11 +120,102 @@ turn_mode() {
     fi
 }
 
+has_suffix() {
+    local candidate
+    for candidate in $2; do
+        case "$1" in
+            *"$candidate") return 0 ;;
+        esac
+    done
+    return 1
+}
+
+is_cxx_file() {
+    has_suffix "$1" "$header_suffixes $module_suffixes $source_suffixes"
+}
+
+module_part() {
+    awk '
+        /^[ \t]*(export[ \t]+)?module[ \t]+[A-Za-z_][A-Za-z0-9_.]*[ \t]*(:[ \t]*[A-Za-z_][A-Za-z0-9_.]*)?[ \t]*;/ {
+            if ($0 ~ /^[ \t]*export[ \t]/ || $0 ~ /:/) { print "interface" } else { print "implementation" }
+            exit
+        }
+    ' "$1" 2>/dev/null
+}
+
+file_declares() {
+    has_suffix "$1" "$header_suffixes" && return 0
+    is_cxx_file "$1" || return 1
+    case "$(module_part "$1")" in
+        interface) return 0 ;;
+        implementation) return 1 ;;
+    esac
+    has_suffix "$1" "$module_suffixes"
+}
+
+file_implements() {
+    is_cxx_file "$1" && ! file_declares "$1"
+}
+
+declaring_files() {
+    local candidate
+    while IFS= read -r candidate; do
+        [ -n "$candidate" ] && file_declares "$candidate" && printf '%s\n' "$candidate"
+    done
+    return 0
+}
+
+implementing_files() {
+    local candidate
+    while IFS= read -r candidate; do
+        [ -n "$candidate" ] && file_implements "$candidate" && printf '%s\n' "$candidate"
+    done
+    return 0
+}
+
+file_beside() {
+    local stem="${1%.*}" other
+    for other in "$stem".*; do
+        [ -f "$other" ] && [ "$other" != "$1" ] || continue
+        if file_declares "$1"; then
+            file_implements "$other" && printf '%s\n' "$other"
+        else
+            file_declares "$other" && printf '%s\n' "$other"
+        fi
+    done
+    return 0
+}
+
+declaring_file_of() {
+    file_beside "$1" | head -n 1
+}
+
+cxx_name_tests=()
+for cxx_suffix in $header_suffixes $module_suffixes $source_suffixes; do
+    [ "${#cxx_name_tests[@]}" -gt 0 ] && cxx_name_tests+=(-o)
+    cxx_name_tests+=(-name "*$cxx_suffix")
+done
+
+cxx_find() {
+    find "$@" -type f \( "${cxx_name_tests[@]}" \)
+}
+
+cxx_grep_includes=()
+for cxx_suffix in $header_suffixes $module_suffixes $source_suffixes; do
+    cxx_grep_includes+=(--include="*$cxx_suffix")
+done
+
+declaring_suffix_alternatives=$(printf '%s\n' $header_suffixes $module_suffixes | sed -e 's/[.+]/\\&/g' | paste -sd'|' -)
+
+cxx_suffix_alternatives=$(printf '%s\n' $header_suffixes $module_suffixes $source_suffixes | sed -e 's/[.+]/\\&/g' | paste -sd'|' -)
+cxx_suffix_pattern="($cxx_suffix_alternatives)\$"
+
 in_gated_root() {
     local folder
+    is_cxx_file "$1" || return 1
     for folder in $gated_roots; do
         case "$1" in
-            "$folder"/*.cpp|"$folder"/*.h) return 0 ;;
+            "$folder"/*) return 0 ;;
         esac
     done
     return 1
@@ -124,7 +223,9 @@ in_gated_root() {
 
 gated_specs=()
 for gated_folder in $gated_roots; do
-    gated_specs+=("$gated_folder/*.cpp" "$gated_folder/*.h")
+    for cxx_suffix in $header_suffixes $module_suffixes $source_suffixes; do
+        gated_specs+=("$gated_folder/*$cxx_suffix")
+    done
 done
 
 stop_gates_wanted() {

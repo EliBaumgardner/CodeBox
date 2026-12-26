@@ -28,7 +28,8 @@ in parentheses, so `$X.size()` with `$X` bound to `a + b` becomes `(a + b).size(
 import os
 import re
 
-from ..workspace import EDIT_ROOTS, ROOT, Refusal
+from ..workspace import EDIT_ROOTS, ROOT, Refusal, is_cxx
+from ..reading.cxx_text import parseable
 from ..reading.tree_shapes import parser
 
 PLACEHOLDER = re.compile(r"\$\$\$([A-Za-z_][A-Za-z_0-9]*)|\$([A-Za-z_][A-Za-z_0-9]*)")
@@ -286,18 +287,19 @@ class TypeOracle:
 
     def load(self):
         """Parse the file with its compile flags and index every expression cursor by extent."""
-        from ..reading.cxx_ast import cindex, unit_arguments
+        from ..reading.cxx_ast import cindex, loads_modules, unit_arguments
         ci = cindex()
         args, unit = unit_arguments(self.rel)
         target = os.path.join(ROOT, self.rel)
-        if self.rel.endswith(".h"):
-            unit = target
-            args = args + ["-x", "c++"]
-        args = args + ["-fdelayed-template-parsing"]
+        if not loads_modules(args):
+            args = args + ["-fdelayed-template-parsing"]
         tu = ci.Index.create().parse(unit, args=args)
         wanted = os.path.realpath(target)
         extents = {}
         for cursor in tu.cursor.walk_preorder():
+            located = cursor.location.file
+            if located is None or os.path.realpath(located.name) != wanted:
+                continue
             where = cursor.extent
             if where.start.file is None:
                 continue
@@ -508,7 +510,7 @@ def cxx_files_under(rel):
     found = []
     for base, _, names in os.walk(os.path.join(ROOT, rel)):
         for name in names:
-            if name.endswith((".cpp", ".h")):
+            if is_cxx(name):
                 found.append(os.path.relpath(os.path.join(base, name), ROOT))
     return found
 
@@ -533,7 +535,7 @@ def cmd_rewrite(opts, resolve_scope):
     for rel in files:
         with open(os.path.join(ROOT, rel), "rb") as fh:
             source = fh.read()
-        tree = parser().parse(source)
+        tree = parser().parse(parseable(source))
         rewrite = FileRewrite(rel, source, pattern, opts.replacement, terms)
         rendered = rewrite.render_node(tree.root_node)
         if not rewrite.sites:

@@ -16,12 +16,71 @@ KEYWORDS = {
 }
 
 
+RAW_STRING = re.compile(r'(?:u8|[uUL])?R"([^\s()\\]*)\(')
+
+
+EXPORT = re.compile(r"\bexport\b")
+
+
+def export_offsets(hidden):
+    """The offsets that say export and nothing else, in text whose strings and comments are
+    hidden: every export keyword, and both braces of a block the keyword opens. With them blanked
+    an exported declaration reads as the same declaration in a header does, and the declarations
+    in an export block stand at the scope the block stands in."""
+    offsets = []
+    for found in EXPORT.finditer(hidden):
+        offsets.extend(range(found.start(), found.end()))
+        opening = found.end()
+        while opening < len(hidden) and hidden[opening].isspace():
+            opening += 1
+        if opening < len(hidden) and hidden[opening] == "{":
+            depth = 0
+            for at in range(opening, len(hidden)):
+                if hidden[at] == "{":
+                    depth += 1
+                elif hidden[at] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        offsets.extend((opening, at))
+                        break
+    return offsets
+
+
 def mask(text):
-    """Blank out strings and comments, preserving length so offsets stay valid."""
+    """Blank out strings, comments and what says export, preserving length and lines so offsets
+    and line numbers stay valid."""
+    hidden = hide_literals(text)
+    out = list(hidden)
+    for at in export_offsets(hidden):
+        out[at] = " "
+    return "".join(out)
+
+
+def parseable(source):
+    """A file's bytes as the syntax-tree parser is given them: what says export blanked, strings
+    and comments kept, every byte where it was. The parser's grammar predates modules: it reads an
+    exported class as an error and the declarations inside it as calls."""
+    out = bytearray(source)
+    for at in export_offsets(hide_literals(source.decode("latin-1"))):
+        out[at] = 32
+    return bytes(out)
+
+
+def hide_literals(text):
+    """Blank out strings and comments, preserving length and lines."""
     out = list(text)
     i, n = 0, len(text)
     while i < n:
         c = text[i]
+        raw = RAW_STRING.match(text, i)
+        if raw and not (i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")):
+            j = text.find(")" + raw.group(1) + '"', raw.end())
+            j = n if j < 0 else j
+            for k in range(raw.end(), j):
+                if text[k] != "\n":
+                    out[k] = " "
+            i = j + len(raw.group(1)) + 2
+            continue
         if c in '"\'':
             j = i + 1
             while j < n:
@@ -32,7 +91,8 @@ def mask(text):
                     break
                 j += 1
             for k in range(i + 1, min(j, n)):
-                out[k] = " "
+                if text[k] != "\n":
+                    out[k] = " "
             i = j + 1
             continue
         if c == "/" and i + 1 < n and text[i + 1] == "/":

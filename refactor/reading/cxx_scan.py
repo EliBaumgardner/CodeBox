@@ -5,7 +5,7 @@ import re
 import subprocess
 import tempfile
 
-from ..workspace import ROOT, TOOL, Refusal, read
+from ..workspace import ROOT, TOOL, Refusal, declares, read
 from .cxx_text import KEYWORDS, mask, line_offsets, match_paren, split_top
 
 SCALARS = {
@@ -114,17 +114,18 @@ def scan_edited(rel, body):
 
 
 def scan_members(files):
-    """class -> {member name: visibility}, covering variables and functions alike."""
+    """class -> {member name: visibility}, covering variables and functions alike. A class is read
+    from a header or from a module unit (.cppm), where it may be declared with export."""
     table = {}
     for rel in files:
-        if not rel.endswith(".h"):
+        if not declares(rel):
             continue
         depth = 0
         stack = []
         pending = None
         for line in mask(read(rel)).split("\n"):
             label = re.match(r"\s*(public|private|protected)\s*:", line)
-            opening = re.match(r"\s*(?:template\s*<[^>]*>\s*)?(class|struct)\s+([A-Za-z_]\w*)", line)
+            opening = re.match(r"\s*(?:export\s+)?(?:template\s*<[^>]*>\s*)?(class|struct)\s+([A-Za-z_]\w*)", line)
             if label and stack:
                 stack[-1][2] = label.group(1)
             elif opening and not re.search(r";\s*$", line):
@@ -171,7 +172,7 @@ def owner_at(funcs, rel, offset, offs):
 
 def find_header_for(cls, files, near=None):
     pattern = re.compile(r"\b(class|struct)\s+" + re.escape(cls) + r"\b([^;{]*)\{")
-    headers = [rel for rel in files if rel.endswith(".h")]
+    headers = [rel for rel in files if declares(rel)]
     if near:
         stem = os.path.splitext(near)[0]
         headers = ([rel for rel in headers if os.path.splitext(rel)[0] == stem]
@@ -255,11 +256,22 @@ DECL_RE = re.compile(
     r"\s+([A-Za-z_]\w*)\s*(?==|;|\{|\()")
 
 
+BINDING = "structured binding"
+BINDING_RE = re.compile(r"\bauto\s*&{0,2}\s*\[([^\[\]]*)\]\s*[:={(]")
+
+
 def parse_declarations(lines):
-    """{name: declared type} for every local these lines introduce, loop variables included."""
+    """{name: declared type} for every local these lines introduce, loop variables included.
+
+    The names of a structured binding (`auto& [key, value] : items`) are locals too. The text
+    names no type for them, so each is filed as BINDING and its type is the compiler's to give."""
     found = {}
     for raw in lines:
         line = re.sub(r"//.*$", "", raw)
+        for m in BINDING_RE.finditer(line):
+            for name in m.group(1).split(","):
+                if re.fullmatch(r"[A-Za-z_]\w*", name.strip()):
+                    found[name.strip()] = BINDING
         for m in re.finditer(r"for\s*\(\s*((?:const\s+)?[A-Za-z_][\w:<>,\s\*&]*?)\s+([A-Za-z_]\w*)\s*[:=]", line):
             found[m.group(2)] = m.group(1).strip()
         m = DECL_RE.match(line)

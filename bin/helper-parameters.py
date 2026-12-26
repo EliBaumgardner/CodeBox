@@ -4,7 +4,7 @@ parameters than a helper may: a helper needing that much of its caller was never
 and the code is better split into steps its own caller runs in turn, or the repeating parameters
 gathered into a struct. Prints one finding per function, and nothing when there are none.
 
-usage: helper-parameters.py --max N [--touched <file of file:line>] <file.cpp> ..."""
+usage: helper-parameters.py --max N [--touched <file of file:line>] <implementing file> ..."""
 
 import argparse
 import os

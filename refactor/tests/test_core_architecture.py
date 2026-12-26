@@ -69,6 +69,11 @@ class CxxBlocksTests(unittest.TestCase):
         brace = code.index("{")
         self.assertTrue(opens_lambda(code, brace))
 
+    def test_opens_lambda_rejects_subscript_operator_body(self):
+        code = "constexpr auto& operator[](this auto& table, Enum key) noexcept [[clang::nonblocking]] { return table.rows[0]; }"
+        brace = code.index("{")
+        self.assertFalse(opens_lambda(code, brace))
+
 
 class HistoryAndCliTests(unittest.TestCase):
     def test_styled_line_summary_with_color_enabled_does_not_raise(self):

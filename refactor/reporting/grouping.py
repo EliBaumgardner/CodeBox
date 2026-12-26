@@ -12,7 +12,7 @@ import json
 import re
 from collections import Counter
 
-from ..workspace import Refusal, read, source_files
+from ..workspace import Refusal, declares, read, source_files
 from ..reading.cxx_blocks import (
     BUILTIN_TYPES,
     Statement,
@@ -542,7 +542,7 @@ def collect_grouping_units(opts):
             continue
         facts.extend(function_facts(func))
     for rel in files:
-        if rel.endswith(".h"):
+        if declares(rel):
             facts.extend(member_facts(rel))
     for fact in facts:
         fact["id"] = "%s:%d:%s" % (fact["file"], fact["line"], fact["check"])

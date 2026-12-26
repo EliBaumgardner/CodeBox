@@ -5,7 +5,7 @@ import sys
 
 from refactor.refactor import main
 
-COMMANDS = ("init", "encap", "decap", "replace", "rewrite", "edit", "undo", "smell", "tidy", "find",
+COMMANDS = ("init", "encap", "decap", "replace", "rewrite", "move", "layers", "edit", "undo", "smell", "tidy", "find",
             "refs", "callers", "reach", "show", "turn", "help", "const_exper", "constexpr", "order", "units", "grouping", "decompose")
 
 

@@ -14,7 +14,7 @@ from ..editing import encapsulate
 from ..reading import cxx_ast
 from ..reading.cxx_scan import parse_params, scan_functions
 from ..reading.cxx_text import mask
-from ..workspace import CONFIG, Refusal, read
+from ..workspace import CONFIG, Refusal, implements, read
 from .turn import added_lines, session_id
 from .units import function_text, scoped_files
 
@@ -236,7 +236,7 @@ def cmd_decompose(opts):
     threshold = opts.lines or readability_setting("decompose_lines", DEFAULT_THRESHOLD)
     constructor_threshold = readability_setting("decompose_constructor_lines", CONSTRUCTOR_THRESHOLD)
     cap = readability_setting("max_helper_parameters", DEFAULT_PARAMETER_CAP)
-    files = [rel for rel in scoped_files(opts.paths) if rel.endswith(".cpp") and not rel.startswith("Tests/")]
+    files = [rel for rel in scoped_files(opts.paths) if implements(rel) and not rel.startswith("Tests/")]
     added = None
     if opts.diff:
         added = added_lines(session_id(opts.session))

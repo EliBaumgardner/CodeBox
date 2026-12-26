@@ -19,7 +19,7 @@ CLASS_OPENING = re.compile(r"^[ \t]*(?:template\s*<[^>]*>\s*)?(?:class|struct)\s
 
 
 def scoped_files(paths):
-    """The .cpp and .h files under the paths given, from every gated root, or the whole source tree
+    """The C++ files under the paths given, from every gated root, or the whole source tree
     when none are."""
     if not paths:
         return source_files()
@@ -27,7 +27,7 @@ def scoped_files(paths):
     roots = [os.path.normpath(p) for p in paths]
     found = [rel for rel in every if any(rel == root or rel.startswith(root + os.sep) for root in roots)]
     if not found:
-        raise Refusal("no .cpp or .h file under %s" % ", ".join(paths))
+        raise Refusal("no C++ file under %s" % ", ".join(paths))
     return found
 
 

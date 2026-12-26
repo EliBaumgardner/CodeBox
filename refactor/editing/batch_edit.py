@@ -30,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 
-from ..workspace import ROOT, SOURCES, Refusal, current_session, gate, read
+from ..workspace import ROOT, SOURCES, Refusal, current_session, gate, is_cxx, read
 
 FILE_MARK = "@@@ "
 OLD_MARK = "<<<"
@@ -226,7 +226,7 @@ def apply_replacements(replacements):
 
 def is_source(rel):
     """Whether the gates that guard Source/ C++ apply to the file."""
-    return rel.startswith(SOURCES + os.sep) and rel.endswith((".cpp", ".h"))
+    return rel.startswith(SOURCES + os.sep) and is_cxx(rel)
 
 
 def transcript_path(session):

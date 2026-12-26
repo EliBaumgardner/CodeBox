@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 
-from .workspace import ROOT, SOURCES, TOOL, Refusal, read
+from .workspace import ROOT, SOURCES, TOOL, Refusal, cxx_suffixes, read
 from .reading.cxx_text import KEYWORDS, line_offsets
 
 IDE_LOCK_DIR = os.path.expanduser("~/.claude/ide")
@@ -237,7 +237,7 @@ def names_a_range(text):
     """True when an encap argument is a file range rather than a return type."""
     if re.fullmatch(r"[^:]+:\d+(:\d+)?-\d+(:\d+)?", text):
         return True
-    return "/" in text or re.search(r"\.(cpp|h|hpp|cc|cxx|mm)\b", text) is not None
+    return "/" in text or text.split(":", 1)[0].endswith(cxx_suffixes())
 
 
 def range_from_selection(record):

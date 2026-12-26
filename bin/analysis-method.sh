@@ -17,7 +17,7 @@ if [ "$mode" = "--turn" ]; then
     if [ -n "$turnKey" ]; then
         marker="$markerDir/codebox-analysis-${turnKey//[^A-Za-z0-9_-]/_}"
         if [ -f "$marker" ]; then
-            echo "Analysis method as before (How to Analyse): verify every claim against the code as it is now, establish how it works before judging it, measure before a verdict on a design idea, one verdict per idea, the work of the change is never a reason, and the reply's form follows the question."
+            echo "Analysis method as before (How to Analyse): verify every claim against the code as it is now, establish how it works before judging it, measure before a verdict on a design idea, one verdict per idea, the work of the change is never a reason, a list of a system's parts comes from one search that lists them all, each verdict, figure and list an earlier answer in this conversation gave is kept or the new answer says what changed it, and the reply's form follows the question."
             exit 0
         fi
         : > "$marker"

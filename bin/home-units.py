@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Print one JSON unit per declaration in a header - a constant, an enum, a struct or class, a free
+"""Print one JSON unit per declaration in a declaring file (a header or a module interface unit,
+called the header below) - a constant, an enum, a struct or class, a free
 function or a macro - ready for `treejev run --units-file`, so a tree can judge whether the
 declaration lives in the right home.
 
@@ -12,7 +13,7 @@ A unit carries the facts a judge needs without opening a file:
 - what the declaration is: its qualified name, kind, line and value
 - its home: the header, its folder, the purpose its top comment states and the folder's other headers
 - its users: every file that names it outside its header, the folder that holds all of them,
-  whether they all sit in one layer (the top two folders, such as Source/Editor) other than its
+  whether they all sit in one layer (the top two folders, such as Modules/Editor) other than its
   home's, and whether the header itself uses it
 - its relatives: other declarations that share a word of its name, the constants that hold the same
   value for what may be the same quantity, and the sibling headers whose subject its name carries"""
@@ -26,6 +27,12 @@ import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+sys.path.insert(0, os.path.dirname(HERE))
+
+from refactor.workspace import ROOT, beside, cxx_suffixes, declares
+
+EXPORTED = re.compile(r'^\s*export\b\s*')
+MODULE_PREAMBLE = re.compile(r'^\s*(?:export\s+)?(?:module|import)\b')
 NAMESPACE = re.compile(r'^\s*namespace\s+([A-Za-z_][\w:]*)?\s*(\{)?')
 RECORD = re.compile(r'^\s*(?:template\s*<[^>]*>\s*)?(struct|class|union)\s+(?:\[\[[^\]]*\]\]\s*)?([A-Za-z_]\w*)\b(?!\s*;)')
 ENUM = re.compile(r'^\s*enum\s+(?:class\s+|struct\s+)?([A-Za-z_]\w*)')
@@ -58,6 +65,29 @@ def load_config():
             return sources, [root for root in roots if os.path.isdir(root)]
     sources = "Source" if os.path.isdir("Source") else "."
     return sources, [sources]
+
+
+def project_path(rel):
+    """A path as the workspace names it: relative to the project root."""
+    return os.path.relpath(os.path.abspath(rel), ROOT)
+
+
+def declares_file(rel):
+    """Whether other files take their declarations from this one: a header, or a module unit
+    whose module line names an interface or a partition."""
+    return declares(project_path(rel))
+
+
+def opens_export_block(code, following):
+    """Whether a line's export keyword opens a block: a brace follows it, on its line or as the
+    next thing in the file."""
+    rest = code[EXPORTED.match(code).end():].strip()
+    if rest:
+        return rest.startswith("{")
+    for later in following:
+        if later.strip():
+            return later.strip().startswith("{")
+    return False
 
 
 def files_under(paths, suffixes):
@@ -127,6 +157,13 @@ def scan_header(rel, lines):
             continue
         continued = raw.rstrip().endswith("\\")
         code = code_only(raw, state)
+        if MODULE_PREAMBLE.match(code):
+            continue
+        exported = EXPORTED.match(code)
+        block = False
+        if exported:
+            block = opens_export_block(code, lines[number:])
+            code = " " * exported.end() + code[exported.end():]
         owner_kinds = [kind for kind, _ in stack]
         at_scope = not owner_kinds or owner_kinds[-1] in ("namespace", "record")
         scope = [name for kind, name in stack if kind in ("namespace", "record") and name]
@@ -159,6 +196,8 @@ def scan_header(rel, lines):
             elif FUNCTION.match(code) and FUNCTION.match(code).group(1) not in KEYWORDS:
                 kind = "member function" if in_record else "function"
                 found.append(declaration(rel, number, raw, kind, FUNCTION.match(code).group(1), scope, "", records))
+        if block and at_scope and opener is None:
+            opener = ("namespace", "")
         if opener and "{" not in code:
             pending = opener
             opener = None
@@ -258,10 +297,10 @@ def use_pattern(entry):
     return re.compile(r'(?<![\w:.>])%s\b' % name)
 
 
-def sibling_source(rel):
-    """The .cpp beside a header, whose member definitions use the header's names unqualified."""
-    stem, _ = os.path.splitext(rel)
-    return stem + ".cpp"
+def sibling_sources(rel):
+    """The implementing files beside a header, whose member definitions use the header's names
+    unqualified."""
+    return [os.path.relpath(os.path.join(ROOT, other)) for other in beside(project_path(rel))]
 
 
 def uses_of(entry, texts):
@@ -273,7 +312,7 @@ def uses_of(entry, texts):
         joined = texts_joined(rel, lines)
         if entry["name"] not in joined:
             continue
-        local = rel in (entry["file"], sibling_source(entry["file"]))
+        local = rel == entry["file"] or rel in sibling_sources(entry["file"])
         rows = []
         for number, row in enumerate(lines, 1):
             if rel == entry["file"] and number == entry["line"]:
@@ -306,7 +345,7 @@ def common_folder(files):
 
 
 def layer_of(rel):
-    """The top two folders of a path, such as Source/Core: the library or root a file belongs to."""
+    """The top two folders of a path, such as Modules/Core: the library or root a file belongs to."""
     return os.sep.join(rel.split(os.sep)[:2])
 
 
@@ -318,7 +357,7 @@ def unit_for(entry, users, index, header_texts, headers):
     home = entry["file"]
     home_folder = os.path.dirname(home)
     home_lines = users.get(home, [])
-    outside = {rel: rows for rel, rows in users.items() if rel not in (home, sibling_source(home))}
+    outside = {rel: rows for rel, rows in users.items() if rel != home and rel not in sibling_sources(home)}
     code_users = sorted(rel for rel in outside if not is_test(rel))
     test_users = sorted(rel for rel in outside if is_test(rel))
     folder = common_folder(code_users) if code_users else ""
@@ -339,7 +378,7 @@ def unit_for(entry, users, index, header_texts, headers):
     same_value = [other for other in index
                   if other is not entry and value and value not in SENTINELS and other["kind"] == "constant" and not is_test(other["file"])
                   and normal_value(other["value"]) == value and same_quantity(entry, other)]
-    siblings = sorted(name for name in os.listdir(home_folder or ".") if name.endswith(".h") and os.path.join(home_folder, name) != home)
+    siblings = sorted(name for name in os.listdir(home_folder or ".") if os.path.join(home_folder, name) != home and declares_file(os.path.join(home_folder, name)))
     user_lines = ["%s (%d lines)" % (rel, len(outside[rel])) for rel in code_users[:USER_LIMIT]]
     if len(code_users) > USER_LIMIT:
         user_lines.append("... and %d more" % (len(code_users) - USER_LIMIT))
@@ -394,16 +433,17 @@ def main(arguments):
             paths.append(word)
     sources, roots = load_config()
     texts = {}
-    for rel in files_under(roots or [sources], (".h", ".hpp", ".cpp", ".cc", ".mm")):
+    for rel in files_under(roots or [sources], cxx_suffixes()):
         with open(rel, encoding="utf-8", errors="replace") as handle:
             texts[rel] = handle.read().split("\n")
-    headers = [rel for rel in texts if rel.endswith((".h", ".hpp"))]
+    headers = [rel for rel in texts if declares_file(rel)]
     index = []
     header_texts = {}
     for rel in headers:
         index.extend(scan_header(rel, texts[rel]))
         header_texts[rel] = top_comment(texts[rel])
-    wanted = set(files_under([path for path in (paths or [sources]) if os.path.exists(path)], (".h", ".hpp")))
+    wanted = {rel for rel in files_under([path for path in (paths or [sources]) if os.path.exists(path)], cxx_suffixes())
+              if declares_file(rel)}
     candidates = [entry for entry in index if entry["file"] in wanted and entry["kind"] not in ("field", "member function")]
     added = added_lines(session) if diff else set()
     units = []

@@ -5,5 +5,7 @@ The findings file you wrote for this question has problems the run checks for:
 
 @{problems}
 
+For a request to trace an effect, return to the caller and follow the same input through guard conditions, paired operations, subsequent updates and cleanup. Read the framework when it owns a step. Show the evidence for what actually happens in Claims and update the Judgement and Alternatives to match it. A request for evidence does not mean the finding is false. Keep a demonstrated failure. When a step disproves it, say which one. Leave only genuinely unresolved effects under Open.
+
 Fix {{out}}/findings.md in place without redoing the research: where a problem names a command to measure a claim with, run that command, correct the claim to what it returns and cite it as measured, or move the claim under Open; move each claim with no path:line under Open or add the line it rests on, put each claim on its own line starting with "- ", and when the brief asked for a Judgement section, move each verdict, cause or recommendation out of Claims into it, and keep the parts the brief gave (title, Commit, Claims, Open, Judgement and Alternatives when the brief asked for them, and Coverage when it asked for that). Write nothing outside {{out}}/. Reply with the path and the number of claims.
 """

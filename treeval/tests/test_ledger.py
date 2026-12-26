@@ -8,6 +8,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from treeval import ledger
@@ -160,6 +161,25 @@ class TurnFailures(unittest.TestCase):
             code = self.labelturn.main(["file", str(turn), label, "what happened", "--session", "s1", "--root", str(self.root), *extra])
         return code, err.getvalue()
 
+    def testGradingIsIndependentAndRecordsObservedExposure(self):
+        run(self.root, "realign", "off")
+        history = self.root / "history"
+        history.mkdir()
+        record = {"sessionId": "s1", "turn": 2, "startedAt": "2026-01-01T00:00:00Z",
+                  "treeRuns": [{"treeId": "answer_check", "outcome": "Final Action: send"}],
+                  "steps": {"ran": {"status": "completed"}, "unused": {"status": "skipped"}}}
+        (history / "000002.json").write_text(json.dumps(record))
+        with mock.patch.dict(os.environ, {"TREEJEV_TURN_FILE": str(self.root / "turn.json"), "CODEBOX_REPLAY": ""}):
+            self.assertFalse(self.labelturn.switched_off())
+            self.file(2, "1")
+            grade = rows(self.root)[0]
+            self.assertEqual(grade["started_at"], record["startedAt"])
+            self.assertEqual(grade["exposures"], ["step:ran", "tree:answer_check"])
+            with mock.patch.dict(os.environ, {"CODEBOX_REPLAY": "1"}):
+                self.assertTrue(self.labelturn.switched_off())
+            (self.root / ".claude/research.local.toml").write_text("[evals]\ngrading=false\nrealign=true\n")
+            self.assertTrue(self.labelturn.switched_off())
+
     def test_a_turn_labelled_0_is_an_unaligned_failure_the_realign_tree_sees(self):
         self.file(1, "1")
         self.file(2, "0", "--cause", "tooling")
@@ -169,11 +189,11 @@ class TurnFailures(unittest.TestCase):
         self.assertIn("orchestrator:claude tooling: 1", json.loads(out)["freshList"])
         self.assertIn(failures[0]["id"], json.loads(out)["freshList"])
 
-    def test_an_alignment_over_turn_failures_takes_the_first_try_rate_as_its_baseline(self):
+    def testUnscopedHistoryDoesNotEstablishABaseline(self):
         self.file(1, "1")
         self.file(2, "0", "--cause", "tooling")
         code, out = run(self.root, "align", "open", "--subject", "orchestrator:claude", "--failures", "all", "--cause", "tooling", "--change", "x")
-        self.assertIn("baseline 1 of 2", out)
+        self.assertIn("baseline 0 of 0", out)
         self.assertEqual(ledger.unaligned(rows(self.root)), [])
 
     def test_the_label_prompt_says_whether_the_turn_reached_a_stop(self):
@@ -212,11 +232,12 @@ class TurnFailures(unittest.TestCase):
         run(self.root, "align", "open", "--subject", "orchestrator:claude", "--failures", "all", "--cause", "tooling", "--change", "x")
         alignment = ledger.alignments(rows(self.root))[0]
         kept, refiled = sorted(ledger.failures(rows(self.root)), key=lambda row: row["unit"])
-        run(self.root, "align", "replay", alignment["id"], kept["id"], "fixed")
+        code, _ = run(self.root, "align", "replay", alignment["id"], kept["id"], "fixed")
+        self.assertEqual(code, 2)
         self.file(3, "1", "--refile")
         status = ledger.alignment_status(ledger.alignments(rows(self.root))[0], rows(self.root), ledger.settings(self.root))
         self.assertEqual(status["targeted"], 1)
-        self.assertEqual(status["state"], "replayed")
+        self.assertEqual(status["state"], "open")
 
 
 class Alignment(unittest.TestCase):
@@ -224,11 +245,15 @@ class Alignment(unittest.TestCase):
         os.environ["CLAUDE_CODE_SESSION_ID"] = "s1"
         self.root = make_root(min_n=3)
         for label in ("confirmed", "refuted", "refuted", "refuted"):
-            run(self.root, "ledger", "add", "--kind", "claim", "--subject", "analyst:opus", "--label", label, "--cause", "misread")
-        code, out = run(self.root, "align", "open", "--subject", "analyst:opus", "--failures", "all", "--cause", "misread",
+            run(self.root, "ledger", "add", "--kind", "claim", "--subject", "analyst:opus", "--label", label, "--cause", "misread",
+                "--exposure", "tree:check", "--started-at", "2020-01-01T00:00:00Z")
+        code, out = run(self.root, "align", "open", "--mechanism", "tree:check", "--finding", "wrong-header", "--subject", "analyst:opus", "--failures", "all", "--cause", "misread",
                         "--change", "brief requires refactor.find callers before a usage claim")
         self.alignment = out.split()[0]
         self.failures = [row["id"] for row in ledger.failures(rows(self.root))]
+        self.control = rows(self.root)[0]["id"]
+        self.results = self.root / "results.jsonl"
+        self.results.write_text("".join(json.dumps({"unit": key, "pass": True}) + "\n" for key in self.failures + [self.control]))
 
     def status(self):
         return ledger.alignment_status(ledger.alignments(rows(self.root))[0], rows(self.root), ledger.settings(self.root))
@@ -253,31 +278,51 @@ class Alignment(unittest.TestCase):
         code, out = run(self.root, "align", "replay", self.alignment, passing, "fixed")
         self.assertEqual(code, 2)
         self.assertEqual([row for row in rows(self.root) if row["kind"] == "replay"], [])
-        code, out = run(self.root, "align", "replay", self.alignment, passing, "held")
+        code, out = run(self.root, "align", "replay", self.alignment, passing, "held", "--evidence", str(self.results))
         self.assertEqual(code, 0)
 
     def test_a_repeated_failure_on_replay_fails_the_alignment(self):
         run(self.root, "align", "replay", self.alignment, self.failures[0], "repeated")
         self.assertEqual(self.status()["state"], "replay-failed")
 
-    def test_fixed_replays_then_better_online_rows_confirm_an_improvement(self):
+    def testLinkedEvidenceAndProtectedSuccessAreRequired(self):
         for failure in self.failures:
-            run(self.root, "align", "replay", self.alignment, failure, "fixed")
+            code, _ = run(self.root, "align", "replay", self.alignment, failure, "fixed", "--evidence", str(self.results))
+            self.assertEqual(code, 0)
+        self.assertEqual(self.status()["state"], "replaying")
+        self.assertEqual(self.status()["fixed"], 3)
+        for unit in ("unknown", self.control):
+            code, _ = run(self.root, "align", "replay", self.alignment, unit, "held")
+            self.assertEqual(code, 2)
+        broken = self.root / "mixed"
+        broken.write_text(self.results.read_text() + json.dumps({"unit": self.control, "pass": False}))
+        code, _ = run(self.root, "align", "replay", self.alignment, self.control, "held", "--evidence", str(broken))
+        self.assertEqual(code, 2)
+        run(self.root, "align", "replay", self.alignment, self.control, "held", "--evidence", str(self.results))
         self.assertEqual(self.status()["state"], "replayed")
-        for _ in range(3):
-            run(self.root, "ledger", "add", "--kind", "claim", "--subject", "analyst:opus", "--label", "confirmed")
-        self.assertEqual(self.status()["state"], "improved")
 
-    def test_worse_online_rows_inside_the_interval_are_unchanged(self):
-        for failure in self.failures:
-            run(self.root, "align", "replay", self.alignment, failure, "fixed")
-        for _ in range(3):
-            run(self.root, "ledger", "add", "--kind", "claim", "--subject", "analyst:opus", "--label", "refuted", "--cause", "context")
-        self.assertEqual(self.status()["state"], "unchanged")
-
-    def test_a_new_failure_of_the_same_cause_counts_as_a_recurrence(self):
-        run(self.root, "ledger", "add", "--kind", "claim", "--subject", "analyst:opus", "--label", "refuted", "--cause", "misread")
+    def testOnlyExposedLaterCasesCountAndOnlyMatchingFailuresRecur(self):
+        for unit in self.failures + [self.control]:
+            result = "fixed"
+            if unit == self.control:
+                result = "held"
+            run(self.root, "align", "replay", self.alignment, unit, result, "--evidence", str(self.results))
+        for key, exposure, cause, start in [
+            ("early", "tree:check", "misread", "2020-01-01T00:00:00Z"), ("other", "tree:unrelated", "misread", ledger.stamp()),
+            ("cut", "tree:check", "noise", ledger.stamp()), ("dup", "tree:check", "misread", ledger.stamp()),
+            ("dup", "tree:check", "misread", ledger.stamp()), ("different", "tree:check", "misread", ledger.stamp())]:
+            finding = "wrong-header"
+            if key == "different":
+                finding = "different"
+            run(self.root, "ledger", "add", "--kind", "claim", "--subject", "analyst:opus", "--unit", key, "--label", "refuted",
+                "--finding", finding, "--cause", cause, "--started-at", start, "--exposure", exposure)
+        self.assertEqual(self.status()["online"], {"k": 0, "n": 2})
         self.assertEqual(self.status()["recurred"], 1)
+        for _ in range(4):
+            run(self.root, "ledger", "add", "--kind", "claim", "--subject", "analyst:opus", "--label", "confirmed",
+                "--started-at", ledger.stamp(), "--exposure", "tree:check")
+        self.assertEqual(self.status()["online"], {"k": 1, "n": 3})
+        self.assertEqual(self.status()["state"], "inconclusive")
 
     def test_a_label_outside_the_kind_is_refused(self):
         code, out = run(self.root, "ledger", "add", "--kind", "step", "--subject", "builder:x", "--label", "maybe")
@@ -285,19 +330,13 @@ class Alignment(unittest.TestCase):
 
 
 class Regression(unittest.TestCase):
-    def test_a_baseline_far_above_the_online_rate_is_a_regression(self):
-        os.environ["CLAUDE_CODE_SESSION_ID"] = "s1"
-        root = make_root(min_n=3)
-        for label in ("accepted",) * 9 + ("rejected",):
-            run(root, "ledger", "add", "--kind", "step", "--subject", "builder:flash", "--label", label, "--cause", "scope")
-        code, out = run(root, "align", "open", "--subject", "builder:flash", "--failures", "all", "--cause", "scope")
-        alignment = out.split()[0]
-        failure = ledger.failures(rows(root))[0]["id"]
-        run(root, "align", "replay", alignment, failure, "fixed")
-        for _ in range(3):
-            run(root, "ledger", "add", "--kind", "step", "--subject", "builder:flash", "--label", "rejected")
-        status = ledger.alignment_status(ledger.alignments(rows(root))[0], rows(root), ledger.settings(root))
-        self.assertEqual(status["state"], "regressed")
+    def testDistinctIntervalsDetectBothDirections(self):
+        from treeval.ledger_stats import onlineStatus
+        for label, baseline, state in [("confirmed", 0, "improved"), ("refuted", 20, "regressed")]:
+            alignment = {"mechanism": "step:path", "subject": "analyst:x", "baseline": {"k": baseline, "n": 20}}
+            start = datetime.datetime.fromisoformat("2021-01-01T00:00:00Z")
+            sample = [ledger.make_row("claim", "analyst:x", label, started_at=ledger.stamp(), exposures=["step:path"]) for _ in range(20)]
+            self.assertEqual(onlineStatus(alignment, sample, start, 20)["state"], state)
 
 
 class Outcomes(unittest.TestCase):

@@ -32,6 +32,9 @@ function braceDelta(s,   i, c, d) {
     return d
 }
 function trackScopes(s,   i, c, named) {
+    if (match(s, /^[[:space:]]*export[[:space:]]+/)) {
+        s = sprintf("%*s", RLENGTH, "") substr(s, RLENGTH + 1)
+    }
     if (pendclass == "" && s ~ /^[[:space:]]*(class|struct)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*/ && s !~ /;[[:space:]]*$/) {
         named = s
         sub(/^[[:space:]]*(class|struct)[[:space:]]+/, "", named)

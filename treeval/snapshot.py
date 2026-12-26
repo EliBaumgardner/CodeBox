@@ -145,11 +145,37 @@ def records(root: Path, session: str) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def runtimePins(root):
+    tree = versions.treejev_repo()
+    if not tree:
+        return {}
+    registry = CLAUDE_HOME / "plugins" / "installed_plugins.json"
+    try:
+        plugins = json.loads(registry.read_text(encoding="utf-8"))["plugins"]
+        entries = plugins.get("codebox@codebox", [])
+        matching = [entry for entry in entries if entry.get("scope") == "project" and
+                    Path(entry.get("projectPath", "/")).resolve() == root.resolve()]
+        if not matching:
+            matching = [entry for entry in entries if entry.get("scope") == "user"]
+        if len(matching) != 1:
+            return {}
+        installed = Path(matching[0]["installPath"])
+        if not (installed / versions.PLUGIN_FILE).is_file():
+            return {}
+        files = {str(p.relative_to(installed)): githubsink.blob_sha(p.read_bytes()) for p in installed.rglob("*")
+                 if p.is_file() and ".git" not in p.parts and "__pycache__" not in p.parts and p.name not in SKIPPED_NAMES}
+        return {"plugin": manifest_id(files), "bundle": githubsink.blob_sha((tree / "dist/cli.js").read_bytes()),
+                "hook": githubsink.blob_sha((Path.home() / ".treejev/bin/treejev-hook").read_bytes()),
+                "settings": githubsink.blob_sha((CLAUDE_HOME / "settings.json").read_bytes())}
+    except (KeyError, ValueError, TypeError, OSError):
+        return {}
+
+
 def capture(root: Path) -> dict:
     trees = {name: working_tree(repo) for name, repo in repositories(root).items()}
     manifest = setup_manifest(root)
     return {"captured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-            "repos": {name: tree for name, tree in trees.items() if tree is not None}, "manifest": manifest}
+            "repos": {name: tree for name, tree in trees.items() if tree is not None}, "manifest": manifest, "runtime": runtimePins(root)}
 
 
 def patch_of(repo: Path, tree: dict) -> bytes | None:
@@ -179,7 +205,7 @@ def blobs_of(repo: Path, shas: list[str]) -> dict[str, bytes]:
 def upload(root: Path, session: str, captured: dict) -> bool:
     settings = sessiondata.read_settings(root)
     places = repositories(root)
-    pointer = {"session": session, "captured_at": captured["captured_at"], "repos": {}, "manifest": None}
+    pointer = {"session": session, "captured_at": captured["captured_at"], "repos": {}, "manifest": None, "runtime": captured.get("runtime", {})}
     for name, tree in captured["repos"].items():
         patch = patch_of(places[name], tree) if name in places else None
         patch_id = githubsink.blob_sha(patch) if patch else None

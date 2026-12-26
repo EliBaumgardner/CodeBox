@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 
-from ..workspace import BUILD_TREES, ROOT, SOURCES, Refusal, read, source_files
+from ..workspace import BUILD_TREES, ROOT, SOURCES, Refusal, declares, read, source_files
 
 LLVM_BINS = ("/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin")
 MIRROR = os.path.expanduser("~/.cache/refactor-clangd")
@@ -304,10 +304,12 @@ def ready_session():
     for commands that ask one question after another and need every answer complete."""
     session = Clangd()
     session.start(report_progress=True)
-    anchor = next((rel for rel in source_files() if rel.endswith(".h")), None)
+    anchor = next((rel for rel in source_files() if declares(rel)), None)
+    if anchor is None:
+        anchor = next(iter(source_files()), None)
     if anchor is None:
         session.stop()
-        raise Refusal("no header under %s/ to open, so clangd would never load its index" % SOURCES)
+        raise Refusal("no C++ file under %s/ to open, so clangd would never load its index" % SOURCES)
     try:
         session.await_ready(anchor)
     except Refusal:

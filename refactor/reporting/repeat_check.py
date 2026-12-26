@@ -11,7 +11,7 @@ import json
 import os
 import sys
 
-from ..workspace import ROOT, SOURCES, current_session, source_files
+from ..workspace import ROOT, SOURCES, current_session, is_cxx, source_files
 from .find import TOKENS, repeating_subjects
 from .turn import added_lines
 
@@ -60,7 +60,7 @@ def source_target(path):
     if not os.path.isabs(path):
         path = os.path.join(ROOT, path)
     rel = os.path.relpath(os.path.realpath(path), os.path.realpath(ROOT))
-    if rel.startswith(SOURCES + os.sep) and rel.endswith((".cpp", ".h")):
+    if rel.startswith(SOURCES + os.sep) and is_cxx(rel):
         return rel
     return None
 

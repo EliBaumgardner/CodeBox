@@ -29,12 +29,12 @@ import tempfile
 from pathlib import Path
 
 from treeval import evidence
+from treeval.projectfolders import treejev_dir
 
 SITE = re.compile(r"(?<![\w/.~-])((?:/|~/)?[\w.~-]+(?:/[\w.~-]+)*\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?")
 LINK = re.compile(r"https?://\S+")
 QUOTE = re.compile(r'quote:\s*(?:"(.*?)"|`(.*?)`)(?=\s*(?:quote:|measured:|\((?:verified|traced|suspected)\)|$))')
 MARGIN = 2
-SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".mm"}
 DEFINITION_NAME = re.compile(r"(?:(\w+)::)?(~?\w+)\s*$")
 PLACEMENT = re.compile(r"(?:\b[Ii]n\s+|^)((?:\w+::)*~?\w+)(?!\w|\.\w|->)")
 
@@ -158,7 +158,7 @@ def check_line(line: str, roots: list[Path]) -> list[str]:
         end = int(last) if last else start
         text = resolved.read_text(errors="replace").splitlines()
         files.append((path, text, start, end))
-        if resolved.suffix in SOURCE_SUFFIXES:
+        if evidence.implements(resolved, roots):
             sources.append((path, text, start, end))
     if sources and (placement := misplaced(claim, sources)):
         problems.append(placement)
@@ -177,22 +177,56 @@ def check_line(line: str, roots: list[Path]) -> list[str]:
     return problems
 
 
-def judged(units: list[dict[str, str]], root: Path) -> tuple[set[str], list[str]] | None:
-    """(ids the claim_evidence tree flags, ids it is unsure of) over the units, run by treejev from the project root,
-    or None when treejev or the tree cannot run there."""
+def judged(units: list[dict[str, str]], root: Path, tree: str = "claim_evidence") -> tuple[set[str], list[str]] | None:
+    """Return flagged and unresolved units separately. An unavailable judge gives no verdict."""
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
         json.dump(units, handle)
     try:
-        run = subprocess.run(["treejev", "run", "claim_evidence", "--units-file", handle.name], cwd=root,
-                             capture_output=True, text=True)
-    except FileNotFoundError:
+        run = subprocess.run(["treejev", "run", tree, "--units-file", handle.name], cwd=root,
+                             capture_output=True, text=True, timeout=180)
+        if run.returncode:
+            return None
+        report = json.loads(run.stdout.partition("\n")[2])
+        flagged = {entry["id"] for entry in report["flagged"]}
+        passed = {entry["id"] for entry in report["passed"]}
+        resolved = flagged | passed
+        return flagged, [unit["id"] for unit in units if unit["id"] not in resolved]
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
         return None
     finally:
         os.unlink(handle.name)
-    if run.returncode != 0 or "\n" not in run.stdout:
-        return None
-    report = json.loads(run.stdout.split("\n", 1)[1])
-    return {entry["id"] for entry in report["flagged"]}, [entry["id"] for entry in report["uncertain"]]
+
+
+def effect_questions(lines: list[str], root: Path) -> list[str]:
+    """Ask for a causal trace on the first analyst draft. Only send excerpts from local project source."""
+    if not (treejev_dir(root) / "trees" / "claim_effect.json").is_file():
+        return []
+    units = []
+    for number, line in enumerate(lines, 1):
+        claim = line[2:].split(" quote:", 1)[0]
+        excerpts = []
+        for path, first, last in SITE.findall(claim.split(" - ", 1)[0]):
+            file = (root / path).resolve()
+            if file.suffix not in evidence.code_suffixes(root) or not file.is_relative_to(root) or not file.is_file():
+                continue
+            source = file.read_text(errors="replace").splitlines()
+            excerpt = "\n".join(source[max(int(first) - 5, 0):int(last or first) + 4])
+            if excerpt:
+                excerpts.append(f"{path}\n{excerpt}")
+        if excerpts:
+            units.append({"id": str(number), "claim": claim, "source": "\n".join(excerpts)})
+    if not units:
+        return []
+    verdict = judged(units, root, "claim_effect")
+    if verdict is None:
+        print("claims: effect review unavailable. Check the causal paths manually.", file=sys.stderr)
+        return []
+    flagged, unresolved = verdict
+    if unresolved:
+        print(f"claims: review the effects in claims {', '.join(unresolved)} manually.", file=sys.stderr)
+    return [f"Trace the effect in claim {unit['id']} through the paths that could prevent or reverse it. "
+            f"Keep supported findings and cite the decisive steps. Separate unresolved effects from facts. {unit['claim']}"
+            for unit in units if unit["id"] in flagged]
 
 
 def evidence_problems(lines: list[str], roots: list[Path]) -> list[str]:
@@ -230,9 +264,13 @@ def main(argv: list[str]) -> int:
     parser.add_argument("file")
     parser.add_argument("--root", action="append", default=[])
     parser.add_argument("--section", default="Claims")
+    parser.add_argument("--review-effects", action="store_true", help="request causal traces for the first analyst draft")
     args = parser.parse_args(argv)
     roots = [Path(root).resolve() for root in args.root] or [Path.cwd()]
-    problems = check(Path(args.file).read_text(errors="replace"), roots, args.section)
+    text = Path(args.file).read_text(errors="replace")
+    problems = check(text, roots, args.section)
+    if args.review_effects:
+        problems.extend(effect_questions(claim_lines(text, args.section), roots[0]))
     for problem in problems:
         print(f"- {problem}")
     return 1 if problems else 0

@@ -5,13 +5,23 @@ import os
 import sys
 
 from refactor.ide_selection import current_file, ide_selection, names_a_range, range_from_selection
-from refactor.workspace import ROOT, SOURCES, TOOL, Refusal, source_files
+from refactor.workspace import ROOT, SOURCES, TOOL, Refusal, is_cxx, source_files
 
 KIND_WORDS = ("function", "repeating", "together")
 SMELL_RULES = ("wrappers", "accessors", "pointers")
 SMELL_POINTER_LEVELS = ("owning", "fields", "every")
 
 COMMAND_SYNTAX = [
+    {
+        "syntax": "refactor.layers [checker arguments]",
+        "desc": "Run the project's cmake/CheckLayers.py",
+        "example": "refactor.layers --check",
+    },
+    {
+        "syntax": "refactor.move <source> <destination> | --manifest FILE | --rollback FILE [--dry-run]",
+        "desc": "Move files, fix project includes and CMake entries and verify the build",
+        "example": "refactor.move --manifest moves.json --dry-run",
+    },
     {
         "syntax": "refactor.init [--gates]",
         "desc": "Write .claude/refactor.toml from the source tree and the configured CMake build, and keep refactor.local.toml out of git",
@@ -151,6 +161,14 @@ def build_parser():
     """The command line: every subcommand the shims call, plus shared color/edit flags."""
     ap = argparse.ArgumentParser(prog="refactor.py")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("layers", prog="refactor.layers", description="Forward arguments to cmake/CheckLayers.py. Use refactor.layers --help for the checker options.")
+    move = sub.add_parser("move", prog="refactor.move", description="Move project files and verify with refactor.edit --build. Paths are project relative.")
+    move.add_argument("paths", nargs="*", help="source file and destination file")
+    move.add_argument("--manifest", help="JSON with moves mapping old to new files and optional before mapping old files to CMake destination anchors")
+    move.add_argument("--retire", action="store_true", help="archive obsolete clean tracked files after migrating their consumers and building")
+    move.add_argument("--rollback", help="undo an unchanged move using its printed journal")
+    move.add_argument("--dry-run", action="store_true", help="list affected paths without writing")
 
     di = sub.add_parser("decap", prog="refactor.decap",
                         help="decapsulate a function into its call sites")
@@ -418,7 +436,7 @@ def resolve_scope(opts, words):
         if os.sep in word or word in (os.curdir, os.pardir) or os.path.exists(word):
             opts.scope += scope_paths(word)
             continue
-        if word.endswith((".cpp", ".h")):
+        if is_cxx(word):
             found = locate_basename(word)
             if not found:
                 raise Refusal("no file under %s/ is named %s" % (SOURCES, word))
@@ -440,7 +458,7 @@ def resolve_scope(opts, words):
         return
     opened = current_file()
     rel = os.path.relpath(os.path.realpath(opened), os.path.realpath(ROOT))
-    if rel.startswith(os.pardir) or not rel.endswith((".cpp", ".h")):
+    if rel.startswith(os.pardir) or not is_cxx(rel):
         raise Refusal("the editor is on %s, which is not a C++ file under %s/ - name a "
                       "path, a file name, a class, or 'all' for the whole tree" % (opened, SOURCES))
     opts.scope = [rel]

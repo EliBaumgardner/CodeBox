@@ -8,7 +8,11 @@ import shutil
 import subprocess
 import tempfile
 
-from ..workspace import BUILD_TREES, ROOT, SOURCES, Refusal, read, source_files
+from ..workspace import BUILD_TREES, DEFAULT_WORKSPACE, ROOT, SOURCES, Refusal, beside, implements, read, source_files
+from .cxx_ast import compile_flags, macos_sdk, nearest_entry
+
+
+HEADER_UNIT = "-fmodule-header"
 
 
 def relative(path):
@@ -40,38 +44,73 @@ def compile_database():
 
 def sdk_arguments():
     """The -isysroot clang-query needs when it is not the compiler the database was written for."""
-    proc = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True)
-    if proc.returncode != 0 or not proc.stdout.strip():
+    sdk = macos_sdk()
+    if not sdk:
         return []
-    return ["--extra-arg=-isysroot", "--extra-arg=" + proc.stdout.strip()]
+    return ["--extra-arg=-isysroot", "--extra-arg=" + sdk]
+
+
+def include_roots():
+    """The project's own folders the build searches for a quoted name, as project-relative paths:
+    every -I folder of the compile database that lies inside the project."""
+    roots = []
+    with open(os.path.join(compile_database(), "compile_commands.json")) as fh:
+        entries = json.load(fh)
+    for entry in entries:
+        words = shlex.split(entry["command"])
+        for at, word in enumerate(words):
+            folder = None
+            if word == "-I" and at + 1 < len(words):
+                folder = words[at + 1]
+            elif word.startswith("-I"):
+                folder = word[2:]
+            if not folder:
+                continue
+            rel = relative(os.path.join(entry["directory"], folder))
+            if not rel.startswith("..") and not os.path.isabs(rel) and rel not in roots:
+                roots.append(rel)
+    return roots
+
+
+def named_file(name, rel, roots):
+    """The project file a quoted include or import names from `rel`: the one beside the file
+    first, then the one under a folder the build searches. None when it is not the project's."""
+    for folder in [os.path.dirname(rel)] + roots:
+        candidate = os.path.normpath(os.path.join(folder, name))
+        if os.path.isfile(os.path.join(ROOT, candidate)):
+            return candidate
+    return None
 
 
 def project_includes():
-    """{file: the project headers it includes directly} for everything under Source/."""
+    """{file: the project headers it includes or imports directly} for everything under Source/."""
     table = {}
+    roots = include_roots()
     for rel in source_files():
         found = []
         for line in read(rel).split("\n"):
-            named = re.match(r'\s*#\s*include\s*"([^"]+)"', line)
+            named = re.match(r'\s*(?:#\s*include|(?:export\s+)?import)\s*"([^"]+)"', line)
             if named:
-                found.append(os.path.normpath(os.path.join(os.path.dirname(rel),
-                                                           named.group(1))))
+                target = named_file(named.group(1), rel, roots)
+                if target:
+                    found.append(target)
         table[rel] = found
     return table
 
 
 def unit_holding(rel, every, includes):
-    """A .cpp whose translation unit contains the header, its sibling for preference."""
-    sibling = rel[:-2] + ".cpp"
-    if sibling in every:
-        return sibling
-    for cpp in every:
+    """A unit whose translation unit contains the header: the file beside it for preference, else
+    one that includes it."""
+    for sibling in beside(rel):
+        if sibling in every:
+            return sibling
+    for unit in every:
         seen = set()
-        stack = [cpp]
+        stack = [unit]
         while stack:
             current = stack.pop()
             if current == rel:
-                return cpp
+                return unit
             for nxt in includes.get(current, []):
                 if nxt not in seen:
                     seen.add(nxt)
@@ -79,9 +118,28 @@ def unit_holding(rel, every, includes):
     return None
 
 
+def database_files(builddir):
+    """(the files the compile database compiles as units of their own, the headers it compiles as
+    header units), as project-relative paths. A header unit is compiled to be imported; a tool
+    that only checks syntax cannot parse one alone, so it is read through the units that import
+    it, like any other header."""
+    units = set()
+    imported = set()
+    with open(os.path.join(builddir, "compile_commands.json")) as fh:
+        for entry in json.load(fh):
+            if HEADER_UNIT in entry["command"]:
+                imported.add(relative(entry["file"]))
+            else:
+                units.add(relative(entry["file"]))
+    return units, imported
+
+
 def translation_units(scope):
-    """The .cpp files to parse: the ones named, and for a header a .cpp that includes it."""
-    every = [rel for rel in source_files() if rel.endswith(".cpp")]
+    """The files to parse: each file that is a unit of its own, and for a header a unit that
+    includes or imports it. A file is a unit of its own when it implements or when the compile
+    database compiles it, as it does a module unit that declares."""
+    compiled, imported = database_files(compile_database())
+    every = [rel for rel in source_files() if rel not in imported and (implements(rel) or rel in compiled)]
     if not scope:
         includes = project_includes()
         reached = set()
@@ -93,18 +151,16 @@ def translation_units(scope):
                     reached.add(nxt)
                     stack.append(nxt)
         return every + [rel for rel in source_files()
-                        if rel.endswith(".h") and rel not in reached]
+                        if rel not in every and rel not in reached and rel not in imported]
     includes = None
     wanted = []
     for rel in scope:
-        if rel.endswith(".cpp"):
+        if rel in every or implements(rel):
             candidate = rel
         else:
             if includes is None:
                 includes = project_includes()
             candidate = unit_holding(rel, every, includes)
-            if candidate is not None and candidate not in every:
-                candidate = None
         if candidate is None:
             candidate = rel
         if candidate not in wanted:
@@ -112,26 +168,11 @@ def translation_units(scope):
     return wanted
 
 
-def nearest_entry(entries, target, fallback):
-    """The database entry whose file sits closest to the target in the tree, for its flags; of
-    entries equally close, the one searching the most include paths."""
-    best = fallback
-    best_rank = (len(os.path.commonpath([ROOT, target])), 0)
-    for entry in entries:
-        if not entry["file"].endswith(".cpp"):
-            continue
-        shared = len(os.path.commonpath([entry["file"], target]))
-        searched = len(re.findall(r"(?:^|\s)-(?:I|isystem)", entry["command"]))
-        if (shared, searched) > best_rank:
-            best = entry
-            best_rank = (shared, searched)
-    return best
-
-
 def header_database(builddir, headers):
-    """A compile database for files no build entry covers - headers no unit includes, and .cpp
-    files of a target the build tree did not configure - each borrowing the flags of the entry
-    nearest to it, so they parse as units of their own."""
+    """A compile database for files no build entry covers - headers no unit includes, and units
+    of a target the build tree did not configure - each borrowing the flags of the entry nearest
+    to it, so they parse as units of their own. A header is named as C++, which its suffix does
+    not say; every other file is read by its suffix."""
     with open(os.path.join(builddir, "compile_commands.json")) as fh:
         entries = json.load(fh)
     sample = None
@@ -146,32 +187,36 @@ def header_database(builddir, headers):
         target = os.path.join(ROOT, rel)
         chosen = nearest_entry(entries, target, sample)
         args = shlex.split(chosen["command"])
-        flags = []
-        skip = False
-        for arg in args[1:]:
-            if skip:
-                skip = False
-                continue
-            if arg == "-o":
-                skip = True
-                continue
-            if arg == "-c" or arg.endswith(".cpp"):
-                continue
-            flags.append(arg)
+        flags = compile_flags(args[1:], chosen["directory"], chosen["file"])
+        if os.path.splitext(rel)[1] in DEFAULT_WORKSPACE.suffixes("headers"):
+            flags += ["-x", "c++"]
         rows.append({"directory": chosen["directory"], "file": target,
-                     "command": shlex.join([args[0]] + flags
-                                           + ["-x", "c++", "-c", target, "-o", os.devnull])})
+                     "command": shlex.join([args[0]] + flags + ["-c", target, "-o", os.devnull])})
     out = tempfile.mkdtemp(prefix="smell-headers-")
     with open(os.path.join(out, "compile_commands.json"), "w") as fh:
         json.dump(rows, fh)
     return out
 
 
+STALE_MODULE = re.compile(r"file '(.+?)' has been modified since the module file '.+?' was built")
+FATAL = re.compile(r"(?:^|: )fatal error: (.*)$")
+
+
 def parse_blocker(stderr):
-    """The diagnostic that makes a run untrustworthy, ignoring the skew clang recovers from."""
-    for line in stderr.splitlines():
-        if ": fatal error: " in line:
-            return line.split(": fatal error: ")[-1]
+    """The diagnostic that makes a run untrustworthy, ignoring the skew clang recovers from. A
+    module file older than a source it was built from is named first, with the way out, and a
+    fatal error before any error it leads to, wherever each stands in the output."""
+    lines = stderr.splitlines()
+    for line in lines:
+        stale = STALE_MODULE.search(line)
+        if stale:
+            return "%s changed after the build's module files were made - build the project, then run this again" \
+                % relative(stale.group(1))
+    for line in lines:
+        fatal = FATAL.search(line)
+        if fatal:
+            return fatal.group(1)
+    for line in lines:
         spot = re.match(r"^(/.+?):\d+:\d+: error: (.*)$", line)
         if spot and relative(spot.group(1)).startswith(SOURCES + "/"):
             return "%s - %s" % (relative(spot.group(1)), spot.group(2))

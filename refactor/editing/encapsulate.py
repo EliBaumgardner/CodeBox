@@ -9,7 +9,7 @@ from ..reading.cxx_text import (mask, line_offsets, line_at, identifiers, strip_
 from ..reading.cxx_ast import local_types, mutated_names, referenced_after, escaping_jumps
 from ..reading.cxx_scan import (scan_functions, scan_members, scan_edited, find_header_for,
                        find_declaration, parse_params, parse_declarations, bare_type,
-                       param_form, expression_type, enclosing_signature)
+                       param_form, expression_type, enclosing_signature, BINDING)
 
 
 class LiftedFunction:
@@ -80,6 +80,9 @@ def derive_parameters(needed, decls, code_mask, enclosing=None, span=None):
         kind = decls[nm]
         if nm in facts:
             kind = facts[nm].spelling
+        if kind == BINDING:
+            raise Refusal("%s is a name of a structured binding and the compiler could not be asked "
+                          "for its type - bind it to a local of a named type, then re-run" % nm)
         if bare_type(kind) == "auto":
             raise Refusal("%s is declared '%s' - name its type explicitly, then re-run"
                           % (nm, kind))
@@ -484,6 +487,10 @@ def encapsulate_statements(text, enclosing, start, end, newname, opts):
     elif live:
         ret_name = live[0]
         ret_type = range_decls[ret_name]
+        if ret_type == BINDING:
+            raise Refusal("%s is a name of a structured binding declared in the range and read "
+                          "after it - a function cannot return one name of a binding, so lift a "
+                          "range that leaves the binding where it is" % ret_name)
         if bare_type(ret_type) == "auto":
             raise Refusal("%s is declared '%s' - name its type explicitly, then re-run"
                           % (ret_name, ret_type))

@@ -54,6 +54,9 @@ default:
 ```toml
 sources      = "Source"                    # the tree read, scanned and renamed in
 edit_roots   = ["Source", "Tests"]         # the trees rewrite and signature edits may touch
+include_roots = []                         # the folders include lines are spelled from; empty: sources alone.
+                                           # A project of modules lists each module's include/ and src/, and
+                                           # refactor.move rewrites a moved file's includes against them
 build_dir    = "cmake-build-debug"         # where every edit is verified
 build_trees  = ["cmake-build-debug", "cmake-build-release"]   # where compile_commands.json is looked for
 build_target = "MyApp"                     # empty skips the build
@@ -62,7 +65,50 @@ history      = ""                          # empty: ~/.cache/refactor-tools/<pro
 
 [test_targets]
 Tests = ["MyApp_Tests"]                    # also built when a file under Tests/ is rewritten
+
+[files]                                    # suffixes of the project's own, added to the lists below
+headers = []
+modules = []
+sources = []
 ```
+
+### File kinds
+
+Every command, gate and check reads any C++ file, whatever its suffix. The lists are in
+`codebox_core/cxx_files.py`, the one place every tool takes them from:
+
+| Kind | Suffixes |
+|---|---|
+| header | `.h` `.hh` `.hpp` `.hxx` `.h++` `.H` `.inl` `.ipp` `.tpp` `.tcc` |
+| module unit | `.cppm` `.ixx` `.ccm` `.cxxm` `.c++m` `.mpp` |
+| source | `.cpp` `.cc` `.cxx` `.c++` `.C` `.mm` |
+
+A project that names its files otherwise adds the suffix to `headers`, `modules` or `sources` under
+`[files]`. Wherever this guide says header it means a file that declares, and wherever it says `.cpp`
+a file that implements, and which of the two a file is comes from the file where it says so:
+
+- a header declares, and a source file with no module line implements
+- a file whose module line exports the module or names a partition (`export module App;`,
+  `export module App:Graph;`, `module App:Detail;`) declares, whatever its suffix
+- a file whose module line names the module alone (`module App;`) implements, whatever its suffix
+- a module-unit suffix with no module line declares
+
+The file beside another is the one of the other part with the same folder and name: `Graph.cppm` or
+`Graph.h` for `Graph.cpp`. `refactor.workspace` answers these for the commands (`is_cxx`, `declares`,
+`implements`, `beside`) and `lib/gates.sh` for the gates (`is_cxx_file`, `file_declares`,
+`file_implements`, `file_beside`), both from the same lists.
+
+An exported declaration reads as the declaration it exports: the scanners blank the `export`
+keyword before they read a line, and the syntax-tree parser, whose grammar predates modules, is
+given the file with the keyword blanked (`parseable` in `refactor/reading/cxx_text.py`). The braces
+of an export block (`export { ... }`) are blanked with the keyword, so what the block holds stands
+at the scope the block stands in.
+
+A module unit is parsed with the flags its own compile-database entry gives it. The entry names the
+modules the unit imports in a response file (`@CMakeFiles/...modmap`) whose paths are relative to
+the build directory; `compile_flags` in `refactor/reading/cxx_ast.py` reads that file and makes
+each path absolute, so the project must have been built once. A header the build compiles to be
+imported (`-fmodule-header`) cannot be parsed alone and is read through a unit that imports it.
 
 The gates live in this repository's `bin/`, and a project turns them on by having a `[gates]` table
 in its `refactor.toml` - without one every gate exits silently, so the commands work in any project
@@ -166,7 +212,9 @@ Either way it derives the parameters and the return value from the data flow, in
 function's `const`/`noexcept`, and places the declaration in the access section the enclosing
 function was declared in. An expression's type is inferred — `bool` for a top-level comparison or
 logical operator, the declared type of a bare local — and `--type <T>` names it when inference
-cannot.
+cannot. The names of a structured binding (`for (auto& [id, node] : nodes)`) are locals like any
+other: each one the selection reads becomes a parameter with the type libclang gives it, and the
+lift is refused when libclang cannot be asked, since the text names no type for them.
 
 A selection may jump out of itself. `refactor.encap` asks libclang what each `break`, `continue` and
 `return` inside the range binds to rather than reading the keywords, so a `break` belonging to a
@@ -437,7 +485,7 @@ The words are order-free. `wrappers`, `accessors` and `pointers` pick a rule, `o
 and anything else says what to scope to, in one of three forms. A word carrying a separator, or
 naming an existing path, is a path — a file or a directory, resolved against the working directory
 first and the project root second, so `Source/Graph`, `/Source/Graph` and a full absolute path all
-name the same folder. A directory stands for every `.cpp` and `.h` beneath it. A bare `Name.cpp` or
+name the same folder. A directory stands for every C++ file beneath it. A bare `Name.cpp` or
 `Name.h` is a file name, found by its basename anywhere under `Source/`. Anything else is a class
 name, which scopes to the files holding that class's function definitions and filters the findings
 down to the functions it owns, so a `.cpp` carrying more than one class reports only the one asked
@@ -477,8 +525,10 @@ run in one `clang-query` process, so a unit is parsed once however many there ar
 written as its line of code and what kind of raw pointer it is.
 
 A header is scoped the same as anything else, through one of three routes to a translation unit.
-`unit_holding` takes the header's sibling `.cpp` where there is one; failing that it walks the
-project include graph built by `project_includes` for a `.cpp` that reaches the header, which is
+`unit_holding` takes the implementing file beside the header where there is one; failing that it
+walks the project include graph built by `project_includes` - quoted `#include` and `import` lines,
+each found beside the file or under a folder the build searches - for a unit that reaches the
+header, which is
 what lets a header-only class such as `AudioUIBridge` be scoped; and failing that — a header nothing
 includes and no target builds — `header_database` writes a compile database that names the header as
 its own unit, with the flags of a representative `Source/` entry and `-x c++`, so it parses

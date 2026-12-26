@@ -34,17 +34,25 @@ changed_ranges() {
 }
 
 declared_names() {
-    awk -v src="$sources" '
+    awk -v src="$sources" -v PRESENT="$(cxx_find "$sources")" -v DECLARING="$(cxx_find "$sources" | declaring_files)" -v SUFFIXES="$declaring_suffix_alternatives" '
+        BEGIN {
+            n = split(DECLARING, listed, "\n"); for (i = 1; i <= n; i++) { declaring[listed[i]] = 1 }
+            n = split(PRESENT, listed, "\n"); for (i = 1; i <= n; i++) { present[listed[i]] = 1 }
+        }
+        function declares(path) {
+            if (path in present) { return (path in declaring) }
+            return path ~ ("^" src "/.*(" SUFFIXES ")$")
+        }
         /^\+\+\+ b\// { file = substr($0, 7); next }
         /^(\+\+\+|---)/ { next }
-        /^[-+]/ && file ~ ("^" src "/.*\\.h$") {
+        /^[-+]/ && declares(file) {
             line = substr($0, 2)
             if (line ~ /^[ \t]*(\/\/|\/?\*)/ || line !~ /[;,{)(=][ \t]*$/) {
                 next
             }
             owner = file
             sub(/^.*\//, "", owner)
-            sub(/\.h$/, "", owner)
+            sub(/\.[^.]*$/, "", owner)
             while (gsub(/<[^<>]*>/, "", line)) { }
             while (match(line, /[A-Za-z_][A-Za-z0-9_]*[ \t]*\(/)) {
                 name = substr(line, RSTART, RLENGTH)
@@ -62,7 +70,7 @@ changed_functions() {
     local ranges files rangefile
     printf '%s\n' "$1" | declared_names
     ranges=$(printf '%s\n' "$1" | changed_ranges)
-    files=$(printf '%s\n' "$ranges" | cut -f1 | sort -u | grep -E "^${sources}/.*\.(cpp|h)\$" | while IFS= read -r f; do
+    files=$(printf '%s\n' "$ranges" | cut -f1 | sort -u | grep -E "^${sources}/.*${cxx_suffix_pattern}" | while IFS= read -r f; do
         if [ -f "$f" ]; then
             echo "$f"
         fi
@@ -97,13 +105,17 @@ callers_of() {
             continue
         fi
         stem="${file%.*}"
-        if grep -qE "\b${name}[[:space:]]*\(.*\boverride\b" "${stem}.h" 2>/dev/null; then
+        header="$file"
+        if file_implements "$file"; then
+            header=$(declaring_file_of "$file")
+        fi
+        if [ -n "$header" ] && grep -qE "\b${name}[[:space:]]*\(.*\boverride\b" "$header" 2>/dev/null; then
             continue
         fi
-        grep -rnE --include='*.cpp' --include='*.h' -e "\b${name}[[:space:]]*>?[[:space:]]*\(" "$sources" 2>/dev/null \
-          | grep -v -e "^${stem}\.cpp:" -e "^${stem}\.h:" \
+        grep -rnE "${cxx_grep_includes[@]}" -e "\b${name}[[:space:]]*>?[[:space:]]*\(" "$sources" 2>/dev/null \
+          | grep -vE -e "^${stem}\.[A-Za-z+]+:" \
           | grep -vE -e '^[^:]+:[0-9]+:[[:space:]]*(#include|//|/?\*)' -e "^[^:]+:[0-9]+:[A-Za-z_].*::${name}[[:space:]]*\(" -e '[[:space:]]override([[:space:];{]|$)' \
-            -e "^[^:]+\.h:[0-9]+:[[:space:]]*[A-Za-z_][A-Za-z0-9_:<>, ]*[[:space:]&*]${name}[[:space:]]*\(" \
+            -e "^[^:]+(${declaring_suffix_alternatives}):[0-9]+:[[:space:]]*[A-Za-z_][A-Za-z0-9_:<>, ]*[[:space:]&*]${name}[[:space:]]*\(" \
           | head -3 \
           | sed "s|^|${qualified} <- |"
     done | awk '!seen[$0]++' | head -10
@@ -116,8 +128,8 @@ change_state() {
         return 1
     fi
     functions=$(changed_functions "$diff" | sort -u)
-    callers=$(callers_of "$functions")
-    jq -n --arg diff "$diff" --arg functions "$(printf '%s\n' "$functions" | cut -f2 | head -15)" --arg callers "$callers" \
+    callers=$(callers_of "$(printf '%s\n' "$diff" | declared_names | sort -u)")
+    jq -n --arg diff "$diff" --arg functions "$(printf '%s\n' "$functions" | cut -f2 | awk '!seen[$0]++' | head -15)" --arg callers "$callers" \
       '{diff: $diff, changedFunctions: $functions, callers: (if $callers == "" then "none outside the changed files" else $callers end)}'
 }
 

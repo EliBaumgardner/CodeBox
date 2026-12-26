@@ -4,7 +4,8 @@ wherever they sit inside one another, including near matches within an edit dist
 import hashlib
 from collections import Counter
 
-from ..workspace import Refusal, read
+from ..workspace import Refusal, is_cxx, read
+from .cxx_text import parseable
 
 BLIND_LEAVES = {"identifier", "field_identifier", "type_identifier", "namespace_identifier",
                 "statement_identifier", "number_literal", "string_literal", "char_literal",
@@ -95,10 +96,10 @@ def candidate_subtrees(files, blind=True):
     reader = parser()
     found = []
     for rel in files:
-        if not rel.endswith((".cpp", ".h")):
+        if not is_cxx(rel):
             continue
         source = read(rel).encode("utf8")
-        tree = reader.parse(source)
+        tree = reader.parse(parseable(source))
         stack = [tree.root_node]
         while stack:
             node = stack.pop()

@@ -25,8 +25,11 @@ import re
 import sys
 from pathlib import Path
 
-EXTENSIONS = ("cpp", "cc", "cxx", "c", "hpp", "hh", "h", "mm", "py", "md", "json", "jsonl", "toml", "yml", "yaml",
-              "sh", "ts", "tsx", "js", "mjs", "txt", "tsv", "cmake", "html", "css", "plist")
+from codebox_core.cxx_files import all_suffixes
+
+CODE_EXTENSIONS = tuple(re.escape(suffix[1:]) for suffix in all_suffixes({}))
+EXTENSIONS = CODE_EXTENSIONS + ("c", "m", "py", "md", "json", "jsonl", "toml", "yml", "yaml",
+                                "sh", "ts", "tsx", "js", "mjs", "txt", "tsv", "cmake", "html", "css", "plist")
 PATH = re.compile(r"(?<![\w/.~$}<>:-])((?:/|~/|\./)?(?:[\w.~-]+/)*[A-Za-z_.][\w.~-]*\.(?:" + "|".join(EXTENSIONS)
                   + r"))(?::(\d+)(?:-(\d+))?)?(?![\w/])")
 URL = re.compile(r"https?://\S+")

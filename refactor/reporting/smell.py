@@ -11,7 +11,7 @@ import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
-from ..workspace import BUILD_TREES, GATED_PATTERN, ROOT, Refusal, core_purpose_api, gated_files, in_gated_root, read, source_files
+from ..workspace import BUILD_TREES, GATED_PATTERN, ROOT, SOURCES, Refusal, core_purpose_api, gated_files, in_gated_root, read, source_files
 from ..reading.cxx_scan import scan_functions
 from . import colors
 
@@ -251,11 +251,10 @@ def gather(scope, rules, owner, pointer_level="owning"):
     extra = sdk_arguments()
     units = translation_units(scope)
     if not units:
-        raise Refusal("no .cpp under Source/ matches %s" % " ".join(scope))
+        raise Refusal("no C++ file under %s/ matches %s" % (SOURCES, " ".join(scope)))
     with open(os.path.join(builddir, "compile_commands.json")) as fh:
         known = {os.path.realpath(entry["file"]) for entry in json.load(fh)}
-    borrowed = [u for u in units
-                if not u.endswith(".cpp") or os.path.realpath(os.path.join(ROOT, u)) not in known]
+    borrowed = [u for u in units if os.path.realpath(os.path.join(ROOT, u)) not in known]
     headerdb = None
     if borrowed:
         headerdb = header_database(builddir, borrowed)

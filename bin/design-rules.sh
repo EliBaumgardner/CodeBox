@@ -60,7 +60,7 @@ if [ "${1:-}" = "--turn-context" ]; then
         context="${context}  no helper with more than ${max_helper_parameters} parameters - one that needs more cannot be separated from its caller: split the caller into steps its own caller runs in turn, or gather the repeating parameters into a struct"$'\n'
         context="${context}  a function of ${decompose_lines}+ lines is decomposed by phase while it is still under the limit: an outer function that reads as a short sequence of named steps, and substantial helpers (10+ lines, one purpose each) for the phases"$'\n'
         context="${context}  a constructor of 12+ lines is split by the cluster of same-shaped setup that would grow (callbacks, buttons and panes, editor formatting): one substantial helper (10+ statement lines) per purpose, usually one or two per constructor, never several of 3 to 6 lines"$'\n'
-        context="${context}  one class per .cpp - do not implement a second class there unless its header declares it"$'\n'
+        context="${context}  one class per implementing file - do not implement a second class there unless its header declares it"$'\n'
         context="${context}  define members in the order the header declares them, and group member variables apart from member functions"$'\n'
         context="${context}  one public: and one private: section per class - never reopen an access section you already closed"$'\n'
         context="${context}  every header declaration you write or give a new use lives where its subject lives: a limit or default beside the value it bounds, one constant per quantity, a header holding only what its top comment says, and a shared library holding only what more than one layer needs"$'\n'
@@ -136,7 +136,7 @@ fi
 
 case "$mode" in
     all)
-        files=$(find $gated_roots -type f \( -name '*.cpp' -o -name '*.h' \) | sort)
+        files=$(cxx_find $gated_roots | sort)
         scope="all $gated_roots files"
         ;;
     file|post-tool)
@@ -188,6 +188,30 @@ case "$mode" in
         scope="files changed vs HEAD"
         ;;
 esac
+
+layer_hits=""
+case "$mode" in
+    post-tool|file) ;;
+    *)
+        if [ "$layer_check" = yes ] && ! refactor.layers --locate >/dev/null 2>&1; then
+            layer_check="no"
+        fi
+        if [ "$layer_check" = yes ]; then
+            if ! layer_result=$(refactor.layers --check 2>&1); then
+                layer_hits="${layer_result:-The layer checker failed without output}"
+            fi
+        fi
+        ;;
+esac
+
+if [ -z "$files" ] && [ -n "$layer_hits" ]; then
+    if [ "$mode" = stop ]; then
+        jq -n --arg r "$layer_hits" '{decision: "block", reason: $r}'
+        exit 0
+    fi
+    printf '%s\n' "$layer_hits" >&2
+    exit 1
+fi
 
 if [ -z "$files" ]; then
     if [ "$mode" = "post-tool" ] || [ "$mode" = "stop" ]; then
@@ -247,7 +271,7 @@ only_added() {
 
 docmap="$work/docmap"
 : > "$docmap"
-echo "$files" | tr ' ' '\n' | grep -E '\.h$' | xargs awk '
+echo "$files" | tr ' ' '\n' | declaring_files | xargs awk '
     FNR == 1 { depth = 0; seen = 0; inside = 0 }
     inside {
         print FILENAME ":" FNR
@@ -264,6 +288,7 @@ echo "$files" | tr ' ' '\n' | grep -E '\.h$' | xargs awk '
         line = $0
         gsub(/"[^"]*"/, "", line)
         sub(/\/\/.*$/, "", line)
+        if (match(line, /^[[:space:]]*export[[:space:]]+/)) { line = sprintf("%*s", RLENGTH, "") substr(line, RLENGTH + 1) }
         depth += gsub(/\{/, "{", line) - gsub(/\}/, "}", line)
     }
 ' >> "$docmap" 2>/dev/null
@@ -281,11 +306,12 @@ echo "$files" | tr ' ' '\n' | grep -v '^$' \
     | grep '^F' > "$funcs"
 
 members="$work/members"
-echo "$files" | tr ' ' '\n' | grep -E '\.h$' | xargs awk '
+echo "$files" | tr ' ' '\n' | declaring_files | xargs awk '
     FNR == 1 { access = ""; curclass = ""; depth = 0 }
     {
         line = $0
         sub(/\/\/.*$/, "", line)
+        if (match(line, /^[[:space:]]*export[[:space:]]+/)) { line = sprintf("%*s", RLENGTH, "") substr(line, RLENGTH + 1) }
 
         if (line ~ /^[[:space:]]*(class|struct)[[:space:]]+[A-Za-z_]/ && line !~ /;[[:space:]]*$/) {
             c = line
@@ -317,7 +343,7 @@ echo "$files" | tr ' ' '\n' | grep -E '\.h$' | xargs awk '
 ' 2>/dev/null > "$members"
 
 classes="$work/classes"
-echo "$files" | tr ' ' '\n' | grep -E '\.h$' | xargs awk '
+echo "$files" | tr ' ' '\n' | declaring_files | xargs awk '
     function squash(s,   g) {
         g = s
         while (sub(/<[^<>]*>/, "", g)) { }
@@ -355,6 +381,7 @@ echo "$files" | tr ' ' '\n' | grep -E '\.h$' | xargs awk '
     {
         line = $0
         sub(/\/\/.*$/, "", line)
+        if (match(line, /^[[:space:]]*export[[:space:]]+/)) { line = sprintf("%*s", RLENGTH, "") substr(line, RLENGTH + 1) }
         gsub(/"[^"]*"/, "\"\"", line)
 
         if (pending == 0 && line ~ /(^|[^A-Za-z0-9_])(class|struct)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*/ && line !~ /;[[:space:]]*$/) {
@@ -529,7 +556,8 @@ smallclass_hits=$(awk -F'\t' '
     { split($3, name, " "); if (!(($1 ":" name[1]) in keep)) { print } }
 ')
 
-enum_hits=$(echo "$files" | xargs awk '
+enum_hits=$(echo "$files" | xargs awk -v DECLARING="$(echo "$files" | tr ' ' '\n' | declaring_files)" '
+    BEGIN { n = split(DECLARING, listed, "\n"); for (i = 1; i <= n; i++) { declaring[listed[i]] = 1 } }
     function trim(s) {
         sub(/^[[:space:]]+/, "", s)
         return s
@@ -537,12 +565,13 @@ enum_hits=$(echo "$files" | xargs awk '
     {
         line = $0
         sub(/\/\/.*$/, "", line)
+        if (match(line, /^[[:space:]]*export[[:space:]]+/)) { line = sprintf("%*s", RLENGTH, "") substr(line, RLENGTH + 1) }
 
         if (line ~ /^[[:space:]]*(mutable[[:space:]]+)?(std::atomic<bool>|bool)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*([Tt]ype|[Mm]ode|[Kk]ind|[Ss]tate|[Ss]tyle)[A-Za-z0-9_]*[[:space:]]*[=;]/) {
             printf "%s:%d:%s - names a mode but holds it in a bool; give the states names in an enum\n", FILENAME, FNR, trim($0)
             next
         }
-        if (FILENAME ~ /\.h$/ \
+        if ((FILENAME in declaring) \
          && line ~ /^[[:space:]]*(int|juce::String)[[:space:]]+[A-Za-z_]*([Tt]ype|[Mm]ode|[Kk]ind|[Ss]tyle)[A-Za-z0-9_]*[[:space:]]*[=;]/) {
             printf "%s:%d:%s - carries a kind in an untyped field; name the alternatives in an enum\n", FILENAME, FNR, trim($0)
         }
@@ -557,6 +586,17 @@ emit "Never write 1-2 line functions, wrappers, or single-operation functions" "
 emit "Anything that needs a getter belongs in public scope"              "$accessor_hits"
 emit "No raw pointers at the pointer_level in .claude/refactor.toml"      "$pointer_hits"
 checked_labels=""
+if [ -f cmake/CheckHeaderOverviews.py ]; then
+    if ! overview_hits=$(printf '%s\n' "$files" | python3 cmake/CheckHeaderOverviews.py --stdin 2>&1); then
+        emit "Header overviews must precede declarations and follow leading includes" "${overview_hits:-Header check failed}"
+    fi
+    checked_labels=", header overview presence and placement"
+    project_unchecked="${project_unchecked}"$'\n'"Verify the overview against the implementation and callers using Documentation/HeaderOverviews.md."
+fi
+if [ "$layer_check" = yes ] && [ "$mode" != post-tool ] && [ "$mode" != file ]; then
+    emit "One-way folder dependencies" "$layer_hits"
+    checked_labels="${checked_labels}, one-way folder dependencies"
+fi
 while IFS=$'\x1f' read -r check_rule check_label check_paths check_in_functions check_skip check_pattern; do
     if [ -z "$check_rule" ]; then
         continue
@@ -576,6 +616,7 @@ while IFS=$'\x1f' read -r check_rule check_label check_paths check_in_functions 
             }
             line = $0
             sub(/\/\/.*$/, "", line)
+            if (match(line, /^[[:space:]]*export[[:space:]]+/)) { line = sprintf("%*s", RLENGTH, "") substr(line, RLENGTH + 1) }
             if (line ~ ENVIRON["PATTERN"]) { printf "%s:%d:%s\n", FILENAME, FNR, $0 }
         }
     ' "$funcs" 2>/dev/null | not_documentation | only_added)

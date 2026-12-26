@@ -24,6 +24,7 @@ DEFAULTS = {
     "postfix_days": 14,
     "judge_sample": 2,
     "realign": True,
+    "grading": True,
 }
 
 VALIDITY = {

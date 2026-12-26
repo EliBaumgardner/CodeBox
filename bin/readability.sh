@@ -49,7 +49,7 @@ fi
 
 case "$mode" in
     all)
-        files=$(find $gated_roots -type f \( -name '*.cpp' -o -name '*.h' \) | sort)
+        files=$(cxx_find $gated_roots | sort)
         scope="all $gated_roots files"
         scoped=0
         ;;
@@ -188,7 +188,7 @@ long_hits=$(awk -F'\t' -v MAX="$maxfunc" -v MIN="$minsplit" -v SCOPED="$scoped" 
 ' "$scan")
 emit "function longer than ${maxfunc} lines - lift a block of ${minsplit}+ lines into its own function" "$long_hits"
 
-cppfiles=$(printf '%s\n' $files | grep '\.cpp$')
+cppfiles=$(printf '%s\n' $files | implementing_files)
 helper_hits=""
 if [ -n "$cppfiles" ]; then
     helper_scope=()
@@ -201,36 +201,34 @@ emit "helper with more than ${maxparams} parameters - it cannot be separated fro
 
 multi_hits=""
 for f in $files; do
-    case "$f" in
-        *.cpp) ;;
-        *) continue ;;
-    esac
-    hdr="${f%.cpp}.h"
-    if [ ! -f "$hdr" ]; then
+    file_implements "$f" || continue
+    hdr=$(declaring_file_of "$f")
+    if [ -z "$hdr" ]; then
         stem="${f##*/}"
-        stem="${stem%.cpp}"
+        stem="${stem%.*}"
         best=""
-        for candidate in "${f%/*}"/*.h; do
-            [ -f "$candidate" ] || continue
+        for candidate in "${f%/*}"/*; do
+            [ -f "$candidate" ] && file_declares "$candidate" || continue
             cstem="${candidate##*/}"
-            cstem="${cstem%.h}"
+            cstem="${cstem%.*}"
             case "$stem" in
                 "$cstem"*)
                     if [ "${#cstem}" -gt "${#best}" ]; then
                         best="$cstem"
+                        hdr="$candidate"
                     fi
                     ;;
             esac
         done
-        if [ -n "$best" ]; then
-            hdr="${f%/*}/${best}.h"
-        fi
+    fi
+    if [ -z "$hdr" ]; then
+        hdr="${f%.*}.h"
     fi
     owner="${hdr##*/}"
-    owner="${owner%.h}"
+    owner="${owner%.*}"
     : > "$work/hdrclasses"
     if [ -f "$hdr" ]; then
-        grep -oE '^[[:space:]]*(class|struct)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*' "$hdr" 2>/dev/null \
+        grep -oE '^[[:space:]]*(export[[:space:]]+)?(class|struct)[[:space:]]+[A-Za-z_][A-Za-z0-9_]*' "$hdr" 2>/dev/null \
             | awk '{ print $NF }' | sort -u > "$work/hdrclasses"
     fi
     extra=$(awk -F'\t' -v F="$f" -v OWNER="$owner" -v HC="$work/hdrclasses" -v SCOPED="$scoped" -v TOUCH="$touched" '
@@ -255,22 +253,21 @@ for f in $files; do
         multi_hits="${multi_hits}  ${f} implements classes that are neither its own nor declared in its header:"$'\n'"${extra}"$'\n'
     fi
 done
-emit "several classes implemented in one .cpp - give each class its own translation unit" "$multi_hits"
+emit "several classes implemented in one file - give each class its own translation unit" "$multi_hits"
 
 order_hits=""
 for f in $files; do
-    case "$f" in
-        *.cpp) ;;
-        *) continue ;;
-    esac
-    hdr="${f%.cpp}.h"
-    [ -f "$hdr" ] || continue
-    cls=$(basename "$f" .cpp)
+    file_implements "$f" || continue
+    hdr=$(declaring_file_of "$f")
+    [ -n "$hdr" ] || continue
+    cls="${f##*/}"
+    cls="${cls%.*}"
     decl=$(awk -v C="$cls" '
         BEGIN { depth = 0; inclass = 0 }
         {
             line = $0
             sub(/\/\/.*$/, "", line)
+            if (match(line, /^[[:space:]]*export[[:space:]]+/)) { line = sprintf("%*s", RLENGTH, "") substr(line, RLENGTH + 1) }
             if (inclass == 0 && line ~ ("^[[:space:]]*(class|struct)[[:space:]]+" C "([^A-Za-z0-9_]|$)") && line !~ /;[[:space:]]*$/) {
                 inclass = 1
                 section = "private"
@@ -336,7 +333,7 @@ for f in $files; do
 done
 emit "definition order does not follow the header's declaration order within each access section - run refactor.order on the file" "$order_hits"
 
-group_all=$(printf '%s\n' "$files" | grep -E '\.h$' | xargs awk -v RELEVANCE="$relevance" -v CHANGED="$changedmap" '
+group_all=$(printf '%s\n' "$files" | declaring_files | xargs awk -v RELEVANCE="$relevance" -v CHANGED="$changedmap" '
     function finish(msg, firstLine, lastLine,   tag, i) {
         if (msg == "") { return }
         tag = "R"
@@ -369,6 +366,7 @@ group_all=$(printf '%s\n' "$files" | grep -E '\.h$' | xargs awk -v RELEVANCE="$r
     {
         line = $0
         sub(/\/\/.*$/, "", line)
+        if (match(line, /^[[:space:]]*export[[:space:]]+/)) { line = sprintf("%*s", RLENGTH, "") substr(line, RLENGTH + 1) }
 
         tmp = line; opens  = gsub(/\{/, "", tmp)
         tmp = line; closes = gsub(/\}/, "", tmp)
@@ -441,7 +439,7 @@ group_hits=$(printf '%s\n' "$group_all" | sed -n 's/^R|//p')
 unchanged="$(printf '%s\n' "$group_all" | sed -n 's/^O|//p')"
 emit "member variables and member functions interleaved - group declarations by kind" "$group_hits"
 
-section_all=$(printf '%s\n' "$files" | grep -E '\.h$' | xargs awk -v RELEVANCE="$relevance" -v CHANGED="$changedmap" '
+section_all=$(printf '%s\n' "$files" | declaring_files | xargs awk -v RELEVANCE="$relevance" -v CHANGED="$changedmap" '
     function finish(msg, firstLine, lastLine,   tag, i) {
         if (msg == "") { return }
         tag = "R"
@@ -463,6 +461,7 @@ section_all=$(printf '%s\n' "$files" | grep -E '\.h$' | xargs awk -v RELEVANCE="
     {
         line = $0
         sub(/\/\/.*$/, "", line)
+        if (match(line, /^[[:space:]]*export[[:space:]]+/)) { line = sprintf("%*s", RLENGTH, "") substr(line, RLENGTH + 1) }
 
         tmp = line; opens  = gsub(/\{/, "", tmp)
         tmp = line; closes = gsub(/\}/, "", tmp)

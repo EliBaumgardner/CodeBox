@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import random
 import re
@@ -34,7 +35,8 @@ from treeval.ledger_stats import (
     failures,
     floors,
     overlap,
-    rate_rows,
+    replaySource,
+    scopedRows,
     rate_text,
     recall,
     status_line,
@@ -81,10 +83,13 @@ from treeval.review_parser import (
 
 
 def cmd_add(args, values) -> int:
+    if args.kind == "replay":
+        print("ledger: use align replay to link a verified case", file=sys.stderr)
+        return 2
     row = make_row(args.kind, args.subject, args.label, unit=args.unit, group=args.group, predicted=args.predicted,
                    severity=severity_of(args.severity or ""), cause=args.cause, confidence=args.confidence, cost=args.cost,
                    source=args.source, evidence=args.evidence, note=args.note, supersedes=args.supersedes,
-                   alignment=args.alignment, session=args.session, question=args.question, finding=args.finding)
+                   alignment=args.alignment, session=args.session, question=args.question, finding=args.finding, started_at=args.started_at, exposures=args.exposure)
     append(values["ledger"], [row])
     print(row["id"])
     return 0
@@ -284,7 +289,7 @@ def cmd_line(args, values) -> int:
     touched = sorted({row["subject"] for row in rows if row.get("session") == session and row["kind"] in FAILURE_KINDS + ("decision", "report")})
     parts = [summary_line(subject_summary(rows, subject)) for subject in touched]
     statuses = [alignment_status(alignment, rows, values) for alignment in alignments(rows)]
-    live = [status for status in statuses if status["state"] not in ("waived", "reverted", "improved", "unchanged", "measured")]
+    live = [status for status in statuses if status["state"] not in ("waived", "reverted", "improved", "inconclusive", "measured")]
     for status in live:
         if status["state"] in ("regressed", "replay-failed"):
             parts.append(f"realign {status['id']} {status['state']}")
@@ -327,13 +332,34 @@ def cmd_align_open(args, values) -> int:
     if unknown or not chosen:
         print(f"ledger: not unaligned failures: {', '.join(unknown) or 'none chosen'}", file=sys.stderr)
         return 2
-    k, n = tally(rate_rows(rows, args.subject))
+    if any(pending[key]["subject"] != args.subject for key in chosen):
+        print("ledger: failures must belong to this subject", file=sys.stderr)
+        return 2
+    eligible = scopedRows(rows, args.subject, args.mechanism)
+    k, n = tally([row for start, row in eligible])
     label = "waived" if args.waive else "open"
-    row = make_row("alignment", args.subject, label, cause=args.cause, failures=chosen, change=args.change or args.waive,
+    row = make_row("alignment", args.subject, label, cause=args.cause, failures=chosen, mechanism=args.mechanism, finding=args.finding, change=args.change or args.waive,
                    files=[item for item in (args.files or "").split(",") if item], replay=args.replay, baseline={"k": k, "n": n})
     append(values["ledger"], [row])
     print(f"{row['id']} {label}: {len(chosen)} failures, baseline {rate_text(k, n)}")
     return 0
+
+
+def replayEvidence(path, case):
+    if not path:
+        return None
+    try:
+        data = Path(path).read_bytes()
+        records = [json.loads(line) for line in data.splitlines() if line.strip()]
+    except (OSError, ValueError):
+        return None
+    keys = {case["id"]}
+    if case.get("unit"):
+        keys.add(case["unit"])
+    matches = [r for r in records if isinstance(r, dict) and isinstance(r.get("unit"), str) and r["unit"] in keys]
+    if not matches or any(r.get("pass") is not True or r.get("error") or r.get("ok") is False for r in matches):
+        return None
+    return hashlib.sha256(data).hexdigest()
 
 
 def cmd_align_replay(args, values) -> int:
@@ -349,7 +375,22 @@ def cmd_align_replay(args, values) -> int:
     if args.result in ("held", "broke") and targeted:
         print(f"ledger: {args.result} is recorded on a case the worker got right, and {args.unit} is one of {alignment['id']}'s failures; name a passing row instead", file=sys.stderr)
         return 2
-    row = make_row("replay", alignment["subject"], args.result, alignment=alignment["id"], unit=args.unit, source="replay", note=args.note)
+    case = next((r for r in rows if r["id"] == args.unit), None)
+    if not replaySource(alignment, case, args.result):
+        print("ledger: replay needs an existing original case of the right subject and outcome", file=sys.stderr)
+        return 2
+    if args.result in ("held", "broke") and case.get("unit") and any(
+            r["id"] in alignment["failures"] and r.get("unit") == case["unit"] for r in rows):
+        print("ledger: the protected success must be a distinct unit", file=sys.stderr)
+        return 2
+    digest = None
+    if args.result in ("held", "fixed"):
+        digest = replayEvidence(args.evidence, case)
+        if not digest:
+            print("ledger: --evidence needs passing JSONL results for this unit", file=sys.stderr)
+            return 2
+    row = make_row("replay", alignment["subject"], args.result, alignment=alignment["id"], unit=args.unit,
+                   source="replay", note=args.note, evidence=args.evidence, evidence_sha256=digest)
     append(values["ledger"], [row])
     print(status_line(alignment_status(alignment, load(values["ledger"]), values), values))
     return 0
@@ -395,6 +436,8 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("unit", "group", "predicted", "severity", "source", "evidence", "note", "supersedes", "alignment", "session",
                  "question", "finding"):
         add.add_argument(f"--{name}", default=None)
+    add.add_argument("--started-at")
+    add.add_argument("--exposure", action="append")
     add.add_argument("--cause", default=None, choices=CAUSES)
     add.add_argument("--confidence", type=float, default=None)
     add.add_argument("--cost", type=float, default=None)
@@ -477,6 +520,8 @@ def build_parser() -> argparse.ArgumentParser:
     opening.add_argument("--cause", default=None, choices=CAUSES)
     opening.add_argument("--change", default=None)
     opening.add_argument("--files", default=None)
+    opening.add_argument("--mechanism")
+    opening.add_argument("--finding")
     opening.add_argument("--replay", default=None)
     opening.add_argument("--waive", default=None)
     opening.set_defaults(handler=cmd_align_open)
@@ -485,6 +530,7 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("alignment")
     replay.add_argument("unit")
     replay.add_argument("result", choices=list(VALIDITY["replay"]))
+    replay.add_argument("--evidence")
     replay.add_argument("--note", default=None)
     replay.set_defaults(handler=cmd_align_replay)
 

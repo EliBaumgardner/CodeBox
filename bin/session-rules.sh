@@ -7,6 +7,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 mode="${1:-}"
 markerDir="${TMPDIR:-/tmp}"
 marker=""
+guide="Documentation/HeaderOverviews.md"
 
 if [ "$mode" = "--hook" ]; then
     sessionId=""
@@ -31,7 +32,7 @@ if [ "$mode" = "--turn" ]; then
     turnKey="${2:-}"
     if [ -n "$turnKey" ]; then
         marker="$markerDir/codebox-rules-${turnKey//[^A-Za-z0-9_-]/_}"
-        if [ -f "$marker" ]; then
+        if [ -f "$marker" ] && [ ! "$guide" -nt "$marker" ]; then
             exit 0
         fi
     fi
@@ -71,6 +72,10 @@ fi
 
 if [ -n "$procedure_file" ] && [ -f "$procedure_file" ]; then
     procedure="${procedure}"$'\n\n'"$(cat "$procedure_file")"
+fi
+
+if [ -f "$guide" ]; then
+    procedure="$procedure"$'\n\n'"$(cat "$guide")"
 fi
 
 rules="## Rules"$'\n\n'"${rules}"$'\n\n'"## Procedure"$'\n\n'"${procedure}"

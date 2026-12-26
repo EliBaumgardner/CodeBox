@@ -1,4 +1,6 @@
 import io
+import hashlib
+import os
 import json
 import subprocess
 import tempfile
@@ -55,6 +57,35 @@ class Versions(unittest.TestCase):
 
 
 class Suite(unittest.TestCase):
+    def testActiveGradeSupersedesCachedLabelAndNoiseIsExcluded(self):
+        tasks = [prompt_row("s-1", "s", 1, label=0, turn=1), prompt_row("s-2", "s", 2, turn=2), prompt_row("s-3", "s", 3, label=0, turn=3)]
+        grade = {"id": "a", "kind": "turn", "subject": labelturn.SUBJECT, "unit": "turn-s-1", "label": "1"}
+        ledger = [grade, dict(grade, unit="turn-s-2", label="0"), dict(grade, unit="turn-s-3", cause="noise")]
+        with mock.patch.object(labelturn, "prompt_rows", return_value=tasks), mock.patch.object(replay.ledger, "load", return_value=ledger):
+            updated = replay.gradedPrompts(Path.cwd())
+        self.assertEqual([r["label"] and r["label"]["value"] for r in updated], ["1", "0", None])
+
+    def testDirtyToolAndRuntimeMustMatchRecordedPins(self):
+        task = {"fidelity": "exact", "runtime": {"bundle": "v1"}, "repos": {"treejev": {"head": "h", "dirty": True, "patch": "b"}}}
+        key = {"arm": "recorded", "tools": {"treejev": {"head": "h", "patch": "b"}}, "runtime": {"bundle": "v1"}}
+        self.assertEqual(replay.mismatchedPin(task, key), "")
+        task["repos"]["treejev"]["patch"] = "changed"
+        self.assertIn("treejev", replay.mismatchedPin(task, key))
+        task["runtime"] = {}
+        self.assertIn("runtime", replay.mismatchedPin(task, key))
+
+    def testReplayUsesOnlyFrozenVerifiedDraft(self):
+        digest = hashlib.sha256(b"original").hexdigest()
+        run = {"treeId": "answer_check", "state": {"answer": {"file": "/tmp/rewritten"}}, "draftSha256": digest}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"TREEJEV_REPLAY_DRAFTS": folder}):
+            self.assertIsNone(replay.replayState(run))
+            path = Path(folder) / (digest + ".md")
+            path.write_text("original\n")
+            path.chmod(0o600)
+            self.assertEqual(replay.replayState(run)["answer"], "original\n")
+            path.write_text("replacement")
+            self.assertIsNone(replay.replayState(run))
+
     def test_fidelity_follows_what_was_saved(self):
         self.assertEqual(replay.fidelity_of(prompt_row("x", "s", 1, snapshot_pointer=EXACT)), "exact")
         self.assertEqual(replay.fidelity_of(prompt_row("x", "s", 1, dirty=False)), "commit")
@@ -140,6 +171,22 @@ class Submodules(unittest.TestCase):
 
 
 class Scoring(unittest.TestCase):
+    def testGradeIncludesWholeArtifactsAndJudgeFailuresStaySeparate(self):
+        longText = "opening" + "x" * 20000 + "ending"
+        task = {"label": "0", "prompt": longText, "response": longText, "reaction": longText}
+        result = {"ok": True, "response": "delivered", "messages": longText, "checks": [], "changed": ["A"]}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(replay.headless, "judge") as judge:
+            patch = Path(folder) / "diff"
+            patch.write_text(longText)
+            result["diff_file"] = str(patch)
+            judge.return_value = {"answer": None, "error": "unavailable", "cost_usd": 0}
+            self.assertEqual(replay.judged(task, result, "model")["error"], "unavailable")
+            prompt = judge.call_args.args[0]
+            self.assertEqual(prompt.count(longText), 5)
+            self.assertIn("delivered", prompt)
+            self.assertFalse(replay.judged(task, dict(result, response=""), "model")["pass"])
+            self.assertEqual(judge.call_count, 1)
+
     def test_a_failed_check_fails_the_run_without_asking_the_judge(self):
         task = {"id": "s-1", "label": "0", "prompt": "p", "response": "r", "reaction": "no"}
         result = {"ok": True, "error": None, "checks": [{"cmd": "make", "passed": False}], "response": "new", "changed": []}

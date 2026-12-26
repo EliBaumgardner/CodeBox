@@ -33,17 +33,19 @@ def answer_of(text: str) -> dict | None:
 
 
 def judge(prompt: str, model: str) -> dict:
-    command = ["claude", "-p", "--model", model, "--output-format", "json", "--no-session-persistence", "--restricted", "--strict-mcp-config", prompt]
+    command = ["claude", "-p", "--model", model, "--output-format", "json", "--no-session-persistence", "--restricted", "--strict-mcp-config"]
     env = {**os.environ, ledger.REPLAY_ENV: "1"}
     with tempfile.TemporaryDirectory(prefix="codebox-judge-") as folder:
         try:
-            done = subprocess.run(command, cwd=folder, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=JUDGE_SECONDS)
+            done = subprocess.run(command, cwd=folder, env=env, input=prompt, capture_output=True, text=True, timeout=JUDGE_SECONDS)
         except (OSError, subprocess.TimeoutExpired) as error:
             return {"answer": None, "error": str(error)[:300], "cost_usd": 0.0}
     try:
         reply = json.loads(done.stdout)
     except ValueError:
         return {"answer": None, "error": (done.stderr or done.stdout or "no output")[:300], "cost_usd": 0.0}
+    if done.returncode or reply.get("is_error"):
+        return {"answer": None, "error": "judge process failed", "cost_usd": reply.get("total_cost_usd") or 0.0}
     answer = answer_of(reply.get("result", ""))
     error = None if answer is not None else f"no JSON answer in: {str(reply.get('result', ''))[:200]}"
     return {"answer": answer, "error": error, "cost_usd": reply.get("total_cost_usd") or 0.0, "usage": reply.get("usage") or {}}

@@ -1,37 +1,71 @@
 """What the compiler knows about a name: the type it really has, and whether that type is one a
 parameter should take by value."""
 
+import importlib.util
 import json
 import os
+import re
 import shlex
+import shutil
 import subprocess
+import sys
 
-from ..workspace import ROOT, SOURCES, Refusal
+from ..workspace import DEFAULT_WORKSPACE, ROOT, SOURCES, Refusal, is_cxx
 from .index import project_database
 
 LIBCLANG = ("/opt/homebrew/opt/llvm/lib/libclang.dylib",
             "/usr/local/opt/llvm/lib/libclang.dylib")
 
+MODULE_FILE = "-fmodule-file="
+MODULE_OUTPUT = "-fmodule-output"
+
+VALUED_OUTPUTS = ("-o", "-MT", "-MF", "-MQ")
+PLAIN_OUTPUTS = ("-c", "-MD", "-MMD", "-MP")
+
 BY_VALUE_KINDS = set()
 _cindex = None
 
 
+def shipped_bindings(library):
+    """The Python bindings that ship beside that libclang for the running Python, loaded from their
+    own file, or None when it ships none.
+
+    The bindings name every cursor kind the library can report, by number. Bindings older than the
+    library raise on a kind they have no name for (an attribute in a system header is enough), so
+    every walk of a unit that reaches one fails; the bindings beside the library always match it.
+    They are loaded by path, under a name of their own, so an installed `clang` package that
+    something imported first cannot stand in for them."""
+    found = os.path.join(os.path.dirname(library), "python%d.%d" % sys.version_info[:2],
+                         "site-packages", "clang", "cindex.py")
+    if not os.path.exists(found):
+        return None
+    spec = importlib.util.spec_from_file_location("refactor_shipped_cindex", found)
+    bindings = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = bindings
+    spec.loader.exec_module(bindings)
+    return bindings
+
+
 def cindex():
-    """The libclang bindings bound to the Homebrew LLVM the compile database was written for."""
+    """The libclang bindings bound to the Homebrew LLVM the compile database was written for: the
+    bindings that LLVM ships when it ships them, the installed `libclang` package otherwise."""
     global _cindex, BY_VALUE_KINDS
     if _cindex is not None:
         return _cindex
-    try:
-        import clang.cindex as ci
-    except ImportError:
-        raise Refusal("the libclang Python bindings are missing - run 'pip install libclang'")
-    for path in LIBCLANG:
-        if os.path.exists(path):
-            try:
-                ci.Config.set_library_file(path)
-            except Exception:
-                pass
-            break
+    library = next((path for path in LIBCLANG if os.path.exists(path)), None)
+    ci = None
+    if library is not None:
+        ci = shipped_bindings(library)
+    if ci is None:
+        try:
+            import clang.cindex as ci
+        except ImportError:
+            raise Refusal("the libclang Python bindings are missing - run 'pip install libclang'")
+    if library is not None:
+        try:
+            ci.Config.set_library_file(library)
+        except Exception:
+            pass
     BY_VALUE_KINDS = {ci.TypeKind.BOOL, ci.TypeKind.CHAR_S, ci.TypeKind.CHAR_U, ci.TypeKind.INT,
                       ci.TypeKind.UINT, ci.TypeKind.LONG, ci.TypeKind.ULONG, ci.TypeKind.SHORT,
                       ci.TypeKind.USHORT, ci.TypeKind.FLOAT, ci.TypeKind.DOUBLE,
@@ -41,45 +75,122 @@ def cindex():
     return ci
 
 
-def unit_arguments(rel):
-    """The compile flags for the translation unit holding the file, less the output and input.
+def macos_sdk():
+    """The macOS SDK's path from xcrun, or "" where there is none: on Linux the compiler and
+    libclang find the system headers themselves."""
+    if shutil.which("xcrun") is None:
+        return ""
+    proc = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
 
-    The database's compiler finds the macOS SDK and its own built-in headers by itself, and
-    libclang finds neither, so both are named when the database leaves them out: the SDK from
-    xcrun, the built-in headers from the clang beside the libclang in use. Without them a parse
-    stops at the first system include and every function body comes back empty."""
+
+def database_entries():
+    """Every entry of the project's compile database, refused when the project has none."""
     database = project_database()
     if database is None:
         raise Refusal("no compile_commands.json - reconfigure with "
                       "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
     with open(database) as fh:
-        entries = json.load(fh)
-    target = os.path.join(ROOT, rel)
+        return json.load(fh)
+
+
+def nearest_entry(entries, target, fallback):
+    """The database entry whose file sits closest to the target in the tree, for its flags; of
+    entries equally close, the one searching the most include paths."""
+    best = fallback
+    best_rank = (len(os.path.commonpath([ROOT, target])), 0)
+    for entry in entries:
+        if not is_cxx(entry["file"]):
+            continue
+        shared = len(os.path.commonpath([entry["file"], target]))
+        searched = len(re.findall(r"(?:^|\s)-(?:I|isystem)", entry["command"]))
+        if (shared, searched) > best_rank:
+            best = entry
+            best_rank = (shared, searched)
+    return best
+
+
+def module_file(word, directory):
+    """A -fmodule-file flag with its file named in full, since the build writes it relative to the
+    directory the compiler runs in."""
+    name, named, path = word[len(MODULE_FILE):].rpartition("=")
+    return MODULE_FILE + name + named + os.path.normpath(os.path.join(directory, path))
+
+
+def compile_flags(words, directory, source):
+    """The flags of one compile command: its output, its input and its dependency file left out,
+    and what it wrote relative to its own directory named in full.
+
+    A build that compiles module units lists each unit's module files in a response file, named
+    with @ and written relative to the build directory. libclang runs from the project and finds
+    neither the response file nor the module files in it, so each response file is read here.
+    Without them the unit's own module is not found and every class it declares comes back
+    unknown."""
+    source = os.path.realpath(os.path.join(directory, source))
+    flags = []
+    pending = list(words)
+    while pending:
+        word = pending.pop(0)
+        if word in VALUED_OUTPUTS:
+            pending[:1] = []
+            continue
+        if word in PLAIN_OUTPUTS or word.startswith(MODULE_OUTPUT):
+            continue
+        if word.startswith("@"):
+            listed = os.path.join(directory, word[1:])
+            if not os.path.isfile(listed):
+                raise Refusal("the build's response file %s is missing - build the project first" % listed)
+            with open(listed) as fh:
+                pending[:0] = shlex.split(fh.read())
+            continue
+        if word.startswith(MODULE_FILE):
+            flags.append(module_file(word, directory))
+            continue
+        if not word.startswith("-") and os.path.realpath(os.path.join(directory, word)) == source:
+            continue
+        flags.append(word)
+    return flags
+
+
+def loads_modules(args):
+    """Whether the unit these flags compile loads a module file. Delayed template parsing crashes
+    clang in such a unit, so a parse that would ask for it checks here first."""
+    return any(word.startswith(MODULE_FILE) for word in args)
+
+
+def unit_arguments(rel):
+    """(the compile flags for the file, the file to parse them with).
+
+    A file the compile database holds is parsed as itself with its own flags, whatever its suffix:
+    a source file, a module unit, a header compiled as a header unit. A file the database lacks
+    borrows the flags of the entry nearest to it and is parsed as itself; a header is then named
+    as C++, since its suffix alone says nothing to the compiler.
+
+    The database's compiler finds the macOS SDK and its own built-in headers by itself, and
+    libclang finds neither, so both are named when the database leaves them out: the SDK from
+    xcrun, the built-in headers from the clang beside the libclang in use. Without them a parse
+    stops at the first system include and every function body comes back empty."""
+    entries = database_entries()
+    target = os.path.realpath(os.path.join(ROOT, rel))
     chosen = None
     for entry in entries:
-        if os.path.realpath(entry["file"]) == os.path.realpath(target):
+        if os.path.realpath(entry["file"]) == target:
             chosen = entry
             break
-    if chosen is None:
+    borrowed = chosen is None
+    if borrowed:
+        sample = None
         for entry in entries:
             if os.sep + SOURCES + os.sep in entry["file"]:
-                chosen = entry
+                sample = entry
                 break
-    if chosen is None:
-        raise Refusal("the compile database holds no %s/ entry to take flags from" % SOURCES)
+        if sample is None:
+            raise Refusal("the compile database holds no %s/ entry to take flags from" % SOURCES)
+        chosen = nearest_entry(entries, target, sample)
     words = shlex.split(chosen["command"])[1:]
-    args = []
-    skip = False
-    for word in words:
-        if skip:
-            skip = False
-            continue
-        if word == "-o":
-            skip = True
-            continue
-        if word == "-c" or word.endswith((".cpp", ".o")):
-            continue
-        args.append(word)
+    args = compile_flags(words, chosen["directory"], chosen["file"])
+    if borrowed and os.path.splitext(rel)[1] in DEFAULT_WORKSPACE.suffixes("headers"):
+        args += ["-x", "c++"]
 
     clang = "clang"
     for path in LIBCLANG:
@@ -87,14 +198,14 @@ def unit_arguments(rel):
             clang = os.path.join(os.path.dirname(os.path.dirname(path)), "bin", "clang")
             break
 
-    sdk = subprocess.run(["xcrun", "--show-sdk-path"], capture_output=True, text=True)
+    sdk = macos_sdk()
     resources = subprocess.run([clang, "-print-resource-dir"], capture_output=True, text=True)
 
-    if "-isysroot" not in args and sdk.returncode == 0 and sdk.stdout.strip():
-        args += ["-isysroot", sdk.stdout.strip()]
+    if "-isysroot" not in args and sdk:
+        args += ["-isysroot", sdk]
     if "-resource-dir" not in args and resources.returncode == 0 and resources.stdout.strip():
         args += ["-resource-dir", resources.stdout.strip()]
-    return args, chosen["file"]
+    return args, target
 
 
 def parse_unit(rel):
@@ -125,12 +236,16 @@ def local_types(rel, low, high):
     """{name: TypeFacts} for every variable declared or parameter visible in that line span.
 
     The span is the enclosing function's, not the selection's, so a name declared above the lifted
-    range is described just as one inside it is."""
+    range is described just as one inside it is. Each name of a structured binding is described
+    too: libclang reports it as an unexposed declaration spelled as the name, carrying the type of
+    the element it is bound to."""
     ci, tu = parse_unit(rel)
     wanted = os.path.realpath(os.path.join(ROOT, rel))
     found = {}
     for cursor in tu.cursor.walk_preorder():
-        if cursor.kind not in (ci.CursorKind.VAR_DECL, ci.CursorKind.PARM_DECL):
+        named_binding = (cursor.kind == ci.CursorKind.UNEXPOSED_DECL
+                         and re.fullmatch(r"[A-Za-z_]\w*", cursor.spelling or "") is not None)
+        if cursor.kind not in (ci.CursorKind.VAR_DECL, ci.CursorKind.PARM_DECL) and not named_binding:
             continue
         where = cursor.location
         if where.file is None or os.path.realpath(where.file.name) != wanted:
@@ -144,7 +259,7 @@ def local_types(rel, low, high):
         if is_reference:
             stripped = canonical.get_pointee()
         spelling = kind.spelling
-        if "__" in spelling:
+        if "__" in spelling or "tuple_element" in spelling:
             spelling = canonical.spelling.replace("std::__1::", "std::")
         found[cursor.spelling] = TypeFacts(spelling,
                                            stripped.kind in BY_VALUE_KINDS,
@@ -235,7 +350,8 @@ def mutated_names(rel, low, high):
             written_by_call(cursor, found)
             continue
         children = list(cursor.get_children())
-        if cursor.kind == ci.CursorKind.BINARY_OPERATOR and len(children) == 2:
+        assigns = (ci.CursorKind.BINARY_OPERATOR, ci.CursorKind.COMPOUND_ASSIGNMENT_OPERATOR)
+        if cursor.kind in assigns and len(children) == 2:
             if set(operator_tokens(cursor, children)) & ASSIGN_OPS:
                 name = rooted_name(children[0])
                 if name:
@@ -353,13 +469,18 @@ def escaping_jumps(rel, low, high):
     """Every jump statement in the line span, each saying whether its target is outside it.
 
     The compiler answers what a regular expression cannot - that a continue below a loop the
-    range itself opened and closed still belongs to the loop the range sits in."""
+    range itself opened and closed still belongs to the loop the range sits in.
+
+    A declaration is placed by its location, never by its extent, until it is known to be in this
+    file: libclang lexes the file to measure an extent, and for a declaration read from a module
+    file whose source has changed since that file was built it lexes past the end of the source
+    and the process dies (a segmentation fault in clang_getCursorExtent)."""
     ci, tu = parse_unit(rel)
     wanted = os.path.realpath(os.path.join(ROOT, rel))
     seen = False
     found = []
     for top in tu.cursor.get_children():
-        where = top.extent.start.file
+        where = top.location.file
         if where is None or os.path.realpath(where.name) != wanted:
             continue
         seen = True

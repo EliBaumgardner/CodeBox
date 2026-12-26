@@ -3,10 +3,10 @@
 pulled up into a base class from a function inlined by hand: when the name is still declared in a
 base, the calls that remain resolve through it and nothing was decapsulated.
 
-Run as `base-declares.py <project root> <header> <class> <name>`. The header is the one that
-declares the class; its base classes are looked up by file name in the project's include
-directories (the ones in the first compile_commands.json found under the project), skipping
-third-party trees, and searched recursively through their own bases. It exits 0 and prints the
+Run as `base-declares.py <project root> <header> <class> <name>`. The header is the file that
+declares the class, a header or a module interface unit; its base classes are looked up by file name in the project's include
+directories and in the folders of the files it compiles, where a module unit sits (both from the
+first compile_commands.json found under the project), skipping third-party trees, and searched recursively through their own bases. It exits 0 and prints the
 header that declares the name, or exits 1 and prints nothing."""
 
 import glob
@@ -14,6 +14,10 @@ import json
 import os
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from codebox_core.cxx_files import HEADER_SUFFIXES, MODULE_SUFFIXES
 
 SKIPPED_TREES = ("/JUCE/", "/Catch2/", "/cmake-build", "/generated-includes", "/JuceLibraryCode", "/opt/", "/Applications/")
 SEARCH_DEPTH = 3
@@ -30,7 +34,9 @@ def read(path):
 
 
 def include_directories(root):
-    """The project's own include directories, from the first compile_commands.json under it."""
+    """The folders a base class's file is looked for in, from the first compile_commands.json
+    under the project: its own include directories, then the folder of every file it compiles,
+    which is where a module unit is found since no include directory leads to one."""
     pattern = os.path.join(root, "cmake-build*", "compile_commands.json")
     for database in sorted(glob.glob(pattern)):
         try:
@@ -44,19 +50,25 @@ def include_directories(root):
                 directory = os.path.normpath(flag[0] or flag[1])
                 if directory not in found and not any(tree in directory + "/" for tree in SKIPPED_TREES):
                     found.append(directory)
+        for entry in entries:
+            directory = os.path.dirname(os.path.normpath(os.path.join(entry.get("directory", ""), entry.get("file", ""))))
+            if directory not in found and not any(tree in directory + "/" for tree in SKIPPED_TREES):
+                found.append(directory)
         return found
     return []
 
 
 def find_header(name, directories):
-    """The path of `name`.h under the directories, searched a few levels down, or nothing."""
+    """The path of the header or module unit named `name` under the directories, searched a few
+    levels down, or nothing."""
     for directory in directories:
         base_depth = directory.rstrip(os.sep).count(os.sep)
         for current, subdirectories, files in os.walk(directory):
             if current.count(os.sep) - base_depth >= SEARCH_DEPTH:
                 subdirectories[:] = []
-            if name + ".h" in files:
-                return os.path.join(current, name + ".h")
+            for suffix in HEADER_SUFFIXES + MODULE_SUFFIXES:
+                if name + suffix in files:
+                    return os.path.join(current, name + suffix)
     return ""
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from datetime import datetime
 
 from treeval.ledger_store import (
     FAILURE_KINDS,
@@ -73,52 +74,101 @@ def recall(rows: list[dict], subject: str, severities=None) -> tuple[int, int]:
     return found, found + missed
 
 
+def scopedRows(rows, subject, mechanism):
+    selected = {}
+    for row in rate_rows(rows, subject):
+        exposures = row.get("exposures")
+        if not mechanism or not isinstance(exposures, list) or mechanism not in exposures or row.get("cause") == "noise":
+            continue
+        if validity(row) is None:
+            continue
+        try:
+            started = datetime.fromisoformat(row["started_at"])
+            if started.tzinfo is None or started > when(row):
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        selected[row.get("unit") or row["id"]] = (started, row)
+    return sorted(selected.values(), key=lambda pair: (pair[0], pair[1]["id"]))
+
+
+def replaySource(alignment, source, result):
+    if not source or source["subject"] != alignment["subject"] or source.get("source") == "replay":
+        return False
+    if source.get("cause") == "noise" or when(source) > when(alignment):
+        return False
+    if result in ("fixed", "repeated"):
+        return source["kind"] in FAILURE_KINDS and validity(source) is False and source["id"] in alignment["failures"]
+    return (source["kind"] == RATE_KIND.get(role(alignment["subject"])) and validity(source) is True
+            and source["id"] not in alignment["failures"])
+
+
+def replayProgress(alignment, rows, replays):
+    sources = {row["id"]: row for row in rows}
+    targets = {unit for unit in alignment.get("failures", []) if replaySource(alignment, sources.get(unit), "fixed")}
+    original = {sources[key].get("unit") for key in targets}
+    fixed = set()
+    held = False
+    for row in replays:
+        source = sources.get(row.get("unit"))
+        digest = row.get("evidence_sha256", "")
+        if row["subject"] != alignment["subject"] or not replaySource(alignment, source, row["label"]):
+            continue
+        if not row.get("evidence") or not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            continue
+        if row["label"] == "fixed":
+            fixed.add(source["id"])
+        if row["label"] == "held" and (not source.get("unit") or source["unit"] not in original):
+            held = True
+    return len(targets), len(fixed), held
+
+
+def onlineStatus(alignment, rows, replayed, minimum):
+    mechanism = alignment.get("mechanism")
+    eligible = scopedRows(rows, alignment["subject"], mechanism)
+    after = [row for start, row in eligible if start > replayed]
+    finding = alignment.get("finding")
+    recurred = sum(1 for row in after if finding and row.get("finding") == finding and validity(row) is False)
+    k, n = tally(after[:minimum])
+    baseline = alignment.get("baseline", {})
+    state = "replayed"
+    if not mechanism:
+        state = "inconclusive"
+    elif n >= minimum:
+        state = "inconclusive"
+        if baseline.get("n", 0) >= minimum:
+            low, high = wilson(k, n)
+            beforeLow, beforeHigh = wilson(baseline["k"], baseline["n"])
+            if low > beforeHigh:
+                state = "improved"
+            elif high < beforeLow:
+                state = "regressed"
+    return {"state": state, "online": {"k": k, "n": n}, "recurred": recurred}
+
+
 def alignment_status(alignment: dict, rows: list[dict], values: dict) -> dict:
-    subject = alignment["subject"]
-    targeted = set(alignment.get("failures", [])) & {row["id"] for row in rows}
     replays = [row for row in rows if row["kind"] == "replay" and row.get("alignment") == alignment["id"]]
     events = [row for row in rows if row["kind"] == "align-event" and row.get("alignment") == alignment["id"]]
-    opened = when(alignment)
-    recurred = [row for row in failures(rows)
-                if row["subject"] == subject and row.get("cause") == alignment.get("cause")
-                and row["id"] not in targeted and when(row) > opened]
-    status = {"id": alignment["id"], "subject": subject, "cause": alignment.get("cause", ""),
-              "opened": alignment["date"], "change": alignment.get("change", ""), "targeted": len(targeted),
-              "fixed": len({row.get("unit") for row in replays if row["label"] == "fixed"} & targeted),
-              "broke": sum(1 for row in replays if validity(row) is False), "recurred": len(recurred),
-              "baseline": alignment.get("baseline", {"k": 0, "n": 0}), "online": {"k": 0, "n": 0}}
+    targeted, fixed, held = replayProgress(alignment, rows, replays)
+    status = {"id": alignment["id"], "subject": alignment["subject"], "cause": alignment.get("cause", ""),
+              "opened": alignment["date"], "change": alignment.get("change", ""), "targeted": targeted,
+              "fixed": fixed, "held": held, "broke": sum(1 for row in replays if validity(row) is False),
+              "recurred": 0, "baseline": alignment.get("baseline", {"k": 0, "n": 0}), "online": {"k": 0, "n": 0}}
     if alignment["label"] == "waived":
         status["state"] = "waived"
-        return status
-    if any(row["label"] == "reverted" for row in events):
+    elif any(row["label"] == "reverted" for row in events):
         status["state"] = "reverted"
-        return status
-    if not replays:
+    elif not replays:
         status["state"] = "open"
-        return status
-    if status["broke"]:
+    elif status["broke"]:
         status["state"] = "replay-failed"
-        return status
-    if status["fixed"] < len(targeted):
+    elif not targeted or (not alignment.get("mechanism") and not any(r.get("evidence_sha256") for r in replays)):
+        status["state"] = "inconclusive"
+    elif fixed < targeted or not held:
         status["state"] = "replaying"
-        return status
-    replayed = max(when(row) for row in replays)
-    after = [row for row in rate_rows(rows, subject) if when(row) > replayed]
-    k, n = tally(after)
-    status["online"] = {"k": k, "n": n}
-    base = status["baseline"]
-    if n < values["min_n"]:
-        status["state"] = "replayed"
-        return status
-    low, high = wilson(k, n)
-    if not base["n"]:
-        status["state"] = "measured"
-    elif low > base["k"] / base["n"]:
-        status["state"] = "improved"
-    elif high < base["k"] / base["n"]:
-        status["state"] = "regressed"
     else:
-        status["state"] = "unchanged"
+        replayed = max(when(row) for row in replays)
+        status.update(onlineStatus(alignment, rows, replayed, values["min_n"]))
     return status
 
 
@@ -225,8 +275,10 @@ def status_line(status: dict, values: dict) -> str:
     base = status["baseline"]
     online = status["online"]
     text = f"{status['id']} {status['subject']} ({status['cause'] or 'no cause'}): {status['state']}"
-    if status["state"] in ("open", "replaying", "replay-failed", "replayed", "measured", "improved", "unchanged", "regressed"):
+    if status["state"] in ("open", "replaying", "replay-failed", "replayed", "measured", "improved", "inconclusive", "regressed"):
         text += f"; replay fixed {status['fixed']} of {status['targeted']}"
+        if not status["held"]:
+            text += ", no protected success verified"
         if status["broke"]:
             text += f", {status['broke']} broke"
     if online["n"] or status["state"] == "replayed":

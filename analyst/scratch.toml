@@ -22,6 +22,8 @@ One fact per line. A claim that rests on several sites names each one (`File.cpp
 ## Judgement
 Your answer to the question, argued from the claims above by their numbers (claims 2 and 5 show ...), with how sure you are and what would change it. Leave a judgement Undecided between named answers when the claims do not decide it.
 
+Before concluding that something fails, trace a concrete input from its caller to the observable effect. Identify the guarantee at entry, the meaning of each state or count and its paired updates. Follow later work that could prevent or reverse the effect, including callbacks, cleanup and paths through the framework. For a tool or compiler guarantee, check which operation the guarantee covers and use a positive and negative probe when possible. Cite the deciding sites as separate facts. State which competing explanation those facts rule out. Keep the local observation if the effect is unproven and say under Open what would decide it.
+
 ## Alternatives
 Every other answer you weighed - another cause, design, reading of the question or fix - one per line starting with "- ", each with the claims that favour it, the claims that count against it, and what would decide between it and your judgement. Look for them: a question with several possible causes or designs has alternatives even when one seems clear. Write "None." only when the question has one factual answer.
 

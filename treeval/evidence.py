@@ -33,7 +33,7 @@ SEARCHERS = {"rg", "grep", "egrep", "fgrep", "ag", "ack"}
 VALUE_OPTIONS = {"-g", "--glob", "-t", "--type", "-T", "--type-not", "-A", "-B", "-C", "-m", "--max-count",
                  "-f", "--file", "--include", "--exclude", "--exclude-dir", "-M", "--max-columns", "--sort"}
 PATTERN_OPTIONS = {"-e", "--regexp"}
-CXX_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".mm", ".h", ".hh", ".hpp", ".hxx"}
+C_SUFFIXES = (".c",)
 DECORATION = re.compile(r"\\[b<>]|\^|\$|\\s\*|\\?\(|\s")
 IDENTIFIER = re.compile(r"[A-Za-z_]\w{2,}")
 GLOB = re.compile(r"[*?\[]")
@@ -41,6 +41,35 @@ KEYWORDS = {"const", "auto", "void", "int", "float", "double", "bool", "char", "
             "class", "struct", "static", "override", "virtual", "public", "private", "protected", "new", "delete",
             "this", "true", "false", "nullptr", "std", "juce", "include", "define", "namespace", "using", "template",
             "typename", "noexcept", "nonblocking", "clang", "inline", "constexpr", "unsigned", "long", "short"}
+
+
+known_workspaces: dict = {}
+
+
+def workspace_at(root):
+    """The refactor suite's reading of the project at root: its file kinds and source folders."""
+    key = str(root)
+    if key not in known_workspaces:
+        from refactor.workspace import Workspace
+        known_workspaces[key] = Workspace.from_root(key)
+    return known_workspaces[key]
+
+
+def code_suffixes(root) -> frozenset:
+    """Every suffix a C or C++ file may carry in the project at root: the shared lists with what
+    the project adds under [files], and C."""
+    return frozenset(C_SUFFIXES + workspace_at(root).cxx_suffixes())
+
+
+def implements(file: Path, roots: list[Path]) -> bool:
+    """Whether a file under one of the roots is a C or C++ file that defines what another
+    declares: a source file, or a module unit whose module line names the module alone."""
+    for root in roots:
+        if file.resolve().is_relative_to(root.resolve()):
+            if file.suffix in C_SUFFIXES:
+                return True
+            return workspace_at(root.resolve()).implements(os.path.relpath(file.resolve(), root.resolve()))
+    return False
 
 
 def searches(command: str) -> list[tuple[str, list[str]]]:
@@ -118,7 +147,7 @@ class NameScopes:
                 if not folder.is_dir():
                     continue
                 found = [os.path.join(base, name) for base, _, names in os.walk(folder)
-                         for name in names if Path(name).suffix in CXX_SUFFIXES]
+                         for name in names if Path(name).suffix in code_suffixes(root)]
                 if found:
                     self.folders.append(folder)
                     files += found
@@ -151,7 +180,7 @@ class NameScopes:
                 if target.is_dir() and any(folder == target or folder.is_relative_to(target) or target.is_relative_to(folder)
                                            for folder in self.folders):
                     return True
-                if target.is_file() and target.suffix in CXX_SUFFIXES:
+                if target.is_file() and target.suffix in code_suffixes(root):
                     files += 1
                     stems.add(stem)
                     break

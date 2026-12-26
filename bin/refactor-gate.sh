@@ -88,7 +88,10 @@ outside_batch() {
 if [ -n "$removed_def" ]; then
     name=$(printf '%s' "$old" | sed -nE "s/$defsig.*/\\2/p" | head -1)
     cls=$(printf '%s' "$old" | sed -nE "s/$defsig.*/\\1/p" | head -1)
-    class_header="${target%.*}.h"
+    class_header=$(declaring_file_of "$target")
+    if [ -z "$class_header" ]; then
+        class_header="${target%.*}.h"
+    fi
     declared_virtual=0
     if grep -E "(^|[^A-Za-z0-9_~])${name}[[:space:]]*\(" "$class_header" 2>/dev/null | grep -qE '(^|[^A-Za-z0-9_])(override|virtual)([^A-Za-z0-9_]|$)'; then
         declared_virtual=1
@@ -98,7 +101,7 @@ if [ -n "$removed_def" ]; then
     fi
     if [ -n "$name" ] && [ "$declared_virtual" -eq 0 ] && ! printf '%s' "$new" | grep -qE "[^A-Za-z0-9_]${name}[[:space:]]*\(" \
         && ! python3 -I "$here/base-declares.py" "$root" "$class_header" "$cls" "$name" >/dev/null 2>&1 ; then
-        callers=$(grep -rnE "\b${name}[[:space:]]*\(" "$sources" --include='*.cpp' 2>/dev/null \
+        callers=$(grep -rnE "\b${name}[[:space:]]*\(" "$sources" "${cxx_grep_includes[@]}" 2>/dev/null \
                   | while IFS= read -r hit; do
                         text=$(printf '%s' "$hit" | cut -d: -f3- | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
                         if [ -n "$text" ] && ! printf '%s' "$old" | grep -qF -- "$text"; then

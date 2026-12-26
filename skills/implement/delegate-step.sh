@@ -62,7 +62,7 @@ review_leads() {
             if (count == 0) { last = first }
             print file "\t" first "\t" last
         }')
-    files=$(printf '%s\n' "$ranges" | cut -f1 | sort -u | grep -E '\.(cpp|cc|cxx|h|hpp|mm)$')
+    files=$(printf '%s\n' "$ranges" | cut -f1 | sort -u | grep -E "$cxx_suffix_pattern")
     functions=""
     if [ -n "$files" ]; then
         rangefile=$(mktemp)
@@ -259,9 +259,9 @@ outside_status > "$run_dir/outside-before.txt"
 "$plugin_root/bin/turn-scope.sh" --snapshot "$session"
 
 if [ -n "$test_targets" ]; then
-    test_line="cmake --build $build_dir --target $test_targets && (cd $build_dir && ctest --output-on-failure)"
+    test_line="cmake --build $build_dir --target $test_targets && (cd $build_dir && ctest -j --output-on-failure)"
 else
-    test_line="(cd $build_dir && ctest --output-on-failure)"
+    test_line="(cd $build_dir && ctest -j --output-on-failure)"
 fi
 
 {
@@ -275,6 +275,10 @@ fi
     printf '%s\n' "- Do not commit, stash, reset or check anything out."
     printf '%s\n' "- End with a short report: each file changed, what the change does, and anything in the brief you did not do and why."
     printf '%s\n' ""
+    if [ -f Documentation/HeaderOverviews.md ]; then
+        cat Documentation/HeaderOverviews.md
+        printf '\n'
+    fi
     printf '%s\n' "## Brief"
     printf '%s\n' ""
     cat "$brief"
@@ -326,6 +330,7 @@ finish() {
         say "models run: $models ($writer_model ran out of quota; see the codebox-agy lines in the writer logs)"
     fi
     say "files changed: $files (added/removed lines: ${counts/$'\t'//})"
+    changed_files | while IFS= read -r f; do "$plugin_root/bin/turn-scope.sh" --record "$f" "$session"; done
     changed_files | sed 's/^/  /' | tee -a "$summary"
     review_leads "$run_dir" | tee -a "$summary"
     say "writer report: $run_dir/writer-$round.log"
@@ -338,6 +343,9 @@ say "writer: $implement_writer on $writer_model (tier: ${tier:-none, the [pipeli
 say "run: $run_id"
 
 export CODEBOX_DELEGATE="$run_id"
+export CODEBOX_EDIT_SCOPE="$run_dir/prompt.md"
+export CODEBOX_EDIT_SOURCES="$sources"
+export TURN_SCOPE_ALL=1
 round=0
 "${writer_command[@]}" -p "$(cat "$run_dir/prompt.md")" > "$run_dir/writer-0.log" 2>&1 \
     || say "writer exited $? (see writer-0.log)"
@@ -356,6 +364,22 @@ while :; do
         diff "$run_dir/outside-before.txt" "$run_dir/outside-after.txt" | tee -a "$summary"
         say "the writer changed files outside ${guarded[*]}; nothing outside them was reverted"
         finish "outside-writes" 4
+    fi
+
+    if ! scope=$(python3 "$plugin_root/bin/delegate_scope.py" "$CODEBOX_EDIT_SCOPE" "$sources" --before "$run_dir/before" 2>&1); then
+        say "$scope"
+        say "Scope check failed. Review the diff against $run_dir/before. No files were reverted."
+        finish "scope-failed" 6
+    fi
+
+    exhausted=$(grep -m1 '^codebox-agy: agy is out of quota on every model' "$run_dir/writer-$round.log")
+    if [ -n "$exhausted" ]; then
+        say "${exhausted#codebox-agy: }"
+        say "build this step yourself now from the brief and review what the writer left, if anything; do not wait for the reset or ask"
+        if [ -s "$run_dir/gates.txt" ]; then
+            cat "$run_dir/gates.txt" | tee -a "$summary"
+        fi
+        finish "quota" 7
     fi
 
     if [ -z "$(changed_files)" ]; then

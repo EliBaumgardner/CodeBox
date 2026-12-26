@@ -46,6 +46,23 @@ def kept_diff(worktree: Path, start: str | None, target: Path) -> str:
     return str(target)
 
 
+def isolated_checkout(source: Path, target: Path, revision: str) -> str:
+    """Fetch the recorded commit and its ancestors without exposing later branches or tags."""
+    resolved = subprocess.run(["git", "-C", str(source), "rev-parse", "--verify", "--end-of-options",
+                               f"{revision}^{{commit}}"], capture_output=True, text=True)
+    if resolved.returncode:
+        return resolved.stderr.strip()
+    commit = resolved.stdout.strip()
+    for command in (["init", "-q", str(target)],
+                    ["-C", str(target), "fetch", "-q", "--no-tags", "--no-write-fetch-head",
+                     "--no-recurse-submodules", str(source.resolve()), commit],
+                    ["-C", str(target), "checkout", "-q", "--detach", commit]):
+        result = subprocess.run(["git", *command], capture_output=True, text=True)
+        if result.returncode:
+            return result.stderr.strip() or "git checkout failed"
+    return ""
+
+
 def checked_out_submodules(root: Path, worktree: Path) -> str:
     listing = subprocess.run(["git", "-C", str(worktree), "ls-tree", "-r", "HEAD"], capture_output=True, text=True).stdout
     for line in listing.splitlines():
@@ -55,22 +72,23 @@ def checked_out_submodules(root: Path, worktree: Path) -> str:
             continue
         target = worktree / path
         shutil.rmtree(target, ignore_errors=True)
-        cloned = subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", str(root / path), str(target)], capture_output=True, text=True)
-        checked = subprocess.run(["git", "-C", str(target), "checkout", "-q", commit], capture_output=True, text=True)
-        if cloned.returncode != 0 or checked.returncode != 0:
-            return f"submodule {path}: {(cloned.stderr + checked.stderr).strip()[:300]}"
+        problem = isolated_checkout(root / path, target, commit)
+        if problem:
+            return f"submodule {path}: {problem}"
     return ""
 
 
 def prepared_worktree(settings: dict, root: Path, task: dict, folder: Path, submodules: bool) -> tuple[Path | None, str]:
     worktree = folder / root.name
-    added = subprocess.run(["git", "-C", str(root), "worktree", "add", "--detach", str(worktree), task["head"]], capture_output=True, text=True)
-    if added.returncode != 0:
-        return None, f"worktree: {added.stderr.strip()[:300]}"
+    problem = isolated_checkout(root, worktree, task["head"])
+    if problem:
+        return None, f"worktree: {problem}"
     if task["patch"]:
         patch = githubsink.read_file(settings, f"{snapshot.PATCHES_FOLDER}/{task['patch']}.patch")
         if patch is None:
             return worktree, "the patch is not in the hub"
+        if githubsink.blob_sha(patch) != task["patch"]:
+            return worktree, "project patch digest mismatch"
         applied = subprocess.run(["git", "-C", str(worktree), "apply", "--binary", "--whitespace=nowarn"], input=patch, capture_output=True)
         if applied.returncode != 0:
             return worktree, f"patch: {applied.stderr.decode()[:300]}"

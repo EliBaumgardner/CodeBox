@@ -28,7 +28,7 @@ if [ -z "$targets" ]; then
     exit 0
 fi
 
-output=$( { cmake --build "$build_dir" --target $targets && (cd "$build_dir" && ctest --output-on-failure); } 2>&1 )
+output=$( { cmake --build "$build_dir" --target $targets && (cd "$build_dir" && ctest -j --output-on-failure); } 2>&1 )
 code=$?
 
 if [ "$code" -ne 0 ]; then

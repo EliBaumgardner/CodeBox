@@ -102,7 +102,9 @@ def reference_rows(symbol, found):
     """{file: [(line, use, container, text)]} for one symbol's references, in file order.
 
     A function is declared wherever a reference sits in the scope that owns it - the class body,
-    or the namespace for a free function - because every call sits inside some function."""
+    or the namespace for a free function - because every call sits inside some function. clangd
+    names no scope at all for a declaration in a module unit's class body, so a reference with no
+    scope is a declaration too."""
     declared = name_position(symbol)
     scope = symbol.get("containerName") or ""
     lines_of = {}
@@ -117,7 +119,7 @@ def reference_rows(symbol, found):
         text = lines_of[rel][start["line"]]
         is_declaration = (rel, start["line"], start["character"]) == declared
         if symbol.get("kind") in CALLABLE_KINDS:
-            is_declaration = is_declaration or (item.get("containerName") or "") == scope
+            is_declaration = is_declaration or (item.get("containerName") or "") in ("", scope)
         use = use_of(text, start["character"], symbol["name"], is_declaration)
         rows.setdefault(rel, []).append((start["line"] + 1, use, item.get("containerName") or "",
                                          text.strip()))

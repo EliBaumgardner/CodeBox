@@ -133,7 +133,7 @@ find_findings_problems() {
         echo "- The Claims section of $findings has no claim lines starting with '- '."
     fi
     grep -vE '^- .*([A-Za-z0-9_./-]+\.[A-Za-z0-9]+:[0-9]+|https?://)' "$run_dir/claim-lines.txt" | sed 's/^/- Claim line without a path:line or link: /'
-    "$suite_root/bin/tree-eval" claims "$findings" --root "$project_root" --root "$suite_root"
+    "$suite_root/bin/tree-eval" claims "$findings" --root "$project_root" --root "$suite_root" "$@"
 }
 
 if [ ! -f "$analyst_profile" ]; then
@@ -142,6 +142,37 @@ if [ ! -f "$analyst_profile" ]; then
 fi
 
 set_analyst_command
+
+# Apply the same protection to the original run, its fallback and the correction.
+protected=no
+if [ -x /usr/bin/sandbox-exec ]; then
+    profile='(version 1)(allow default)(deny file-write* (subpath (param "PROJECT")))'
+    parameters=(-D "PROJECT=$project_root")
+    build_paths=$(PYTHONPATH="$suite_root${PYTHONPATH:+:$PYTHONPATH}" python3 - <<'PY'
+from pathlib import Path
+from codebox_core.config import load_layered_toml
+
+root = Path.cwd()
+settings = load_layered_toml(".claude/research.toml")
+builds = [*settings.get("build_trees", []), settings.get("build_dir")]
+for name in dict.fromkeys(builds):
+    if not name:
+        continue
+    path = (root / name).resolve()
+    if path != root and path.is_relative_to(root) and path == (root / name).absolute():
+        print(path)
+PY
+    ) || fail "build paths"
+    index=0
+    while IFS= read -r directory; do
+        [ -n "$directory" ] || continue
+        parameters+=(-D "BUILD$index=$directory")
+        profile+="(allow file-write* (subpath (param \"BUILD$index\")))"
+        index=$((index + 1))
+    done <<< "$build_paths"
+    analyst_command=(env GIT_OPTIONAL_LOCKS=0 /usr/bin/sandbox-exec "${parameters[@]}" -p "$profile" "${analyst_command[@]}")
+    protected=yes
+fi
 
 log "question: $subject"
 log "brief: $brief"
@@ -164,7 +195,11 @@ log "running: this takes minutes and analyze.log stays nearly empty until the ag
 "${analyst_command[@]}" -p "$(cat "$run_dir/prompt.md")" > "$run_dir/analyze.log" 2>&1 \
     || fail "analyze ($analyst exited $?, see analyze.log)"
 
-find_findings_problems > "$run_dir/problems.txt"
+if [ "$brief" = analysis ]; then
+    find_findings_problems --review-effects > "$run_dir/problems.txt"
+else
+    find_findings_problems > "$run_dir/problems.txt"
+fi
 if [ -s "$run_dir/problems.txt" ]; then
     log "correction 1/1: asking $analyst to fix:"
     cat "$run_dir/problems.txt" | tee -a "$summary"
@@ -181,10 +216,13 @@ fi
 git status --porcelain --untracked-files=all > "$run_dir/git-after.txt"
 find .claude "$(dirname "$analyst_profile")" -type f -newer "$run_dir/analysis.marker" ! -path '*/evals/*' ! -path '*/session-data/*' ! -path '*/delegation.tsv' 2>/dev/null > "$run_dir/outside-writes.txt"
 if ! cmp -s "$run_dir/git-before.txt" "$run_dir/git-after.txt" || [ -s "$run_dir/outside-writes.txt" ]; then
-    log "the analysis agent wrote inside the repository; nothing was reverted"
+    log "Project files changed during the run. Check affected findings against the current files."
     diff "$run_dir/git-before.txt" "$run_dir/git-after.txt" >> "$summary"
     cat "$run_dir/outside-writes.txt" >> "$summary"
-    fail "write guard"
+    if [ "$protected" != yes ]; then
+        log "Write attribution unavailable on this platform. No files were reverted."
+        fail "write guard"
+    fi
 fi
 
 if [ -s "$run_dir/problems.txt" ]; then

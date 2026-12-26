@@ -15,23 +15,27 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from refactor.workspace import cxx_suffixes
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 CASE = re.compile(r'^(TEST_CASE|TEMPLATE_TEST_CASE|SCENARIO)\s*\(\s*"((?:[^"\\]|\\.)*)"\s*(?:,\s*"([^"]*)")?')
 ASSERTION = re.compile(r'^\s*(CHECK|REQUIRE|CHECK_FALSE|REQUIRE_FALSE|CHECK_THAT|REQUIRE_THAT|CHECK_NOTHROW|REQUIRE_NOTHROW|CHECK_THROWS\w*|REQUIRE_THROWS\w*|STATIC_REQUIRE\w*|STATIC_CHECK\w*|FAIL\w*|SUCCEED)\s*\(')
-INCLUDE = re.compile(r'^\s*#include\s+[<"]([^>"]+)[>"]')
-TEST_HEADERS = ("catch2/", "Support/")
+INCLUDE = re.compile(r'^\s*(?:#include|import)\s+[<"]?([^>";]+?)[>"]?\s*;?\s*$')
+TEST_HEADERS = ("catch2/", "Support/", "JuceKit/", "std")
 BODY_LIMIT = 160
 
 
 def test_files(paths):
-    """Every .cpp under the given files and folders."""
+    """Every C++ file under the given files and folders."""
     found = []
     for path in paths:
         if os.path.isfile(path):
             found.append(path)
             continue
         for folder, _, names in os.walk(path):
-            found.extend(os.path.join(folder, name) for name in names if name.endswith(".cpp"))
+            found.extend(os.path.join(folder, name) for name in names if name.endswith(cxx_suffixes()))
     return sorted(found)
 
 

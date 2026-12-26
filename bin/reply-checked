@@ -1,21 +1,12 @@
 #!/usr/bin/env python3
-"""Whether the reply on screen is the text a check tree read: yes or no.
-
-A check of a reply is for the owner: the judge reads the reply the owner will read. So a Stop step asks this, not
-whether the check was called. It reads the Stop payload on stdin and the tree id as its argument. It finds the
-latest run of that tree since the owner's last prompt, takes the field the run gave as {"file": path}, and reads the
-file as it is now. It prints yes when nearly all of that text appears, in order, in the reply on screen. It prints no
-when the tree did not run, read no file, or read a text the reply does not carry.
-"""
-
-import difflib
+import hashlib
 import json
 import os
 import re
 import sys
 
 TAIL_LINES = 4000
-CONTAINED = 0.9
+DIGEST = re.compile(r"\nDraft-SHA256: ([0-9a-f]{64})\s*$")
 
 
 def events(path):
@@ -52,35 +43,64 @@ def blocks(parsed):
                 yield block
 
 
-def cli_state_file(block, tree):
-    command = (block.get("input") or {}).get("command") or ""
-    match = re.search(rf"\brun\s+{re.escape(tree)}\b.*?--state-file\s+(\S+)", command)
-    return os.path.expanduser(match.group(1).strip("'\"")) if block.get("name") == "Bash" and match else None
+def resultDigest(parsed, tree):
+    latest = None
+    digest = None
+    observed = False
+    for event in parsed:
+        content = (event.get("message") or {}).get("content", [])
+        if event.get("isSidechain") or not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if event.get("type") == "assistant" and block.get("type") == "tool_use":
+                name = block.get("name", "")
+                args = block.get("input") or {}
+                direct = name == f"mcp__treejev__treejev_run_{tree}"
+                evaluate = name == "mcp__treejev__treejev_evaluate" and args.get("tree_id") == tree
+                cli = name == "Bash" and re.search(rf"\brun\s+{re.escape(tree)}\b", args.get("command", ""))
+                if direct or evaluate or cli:
+                    latest, digest, observed = block.get("id"), None, True
+            if not latest or event.get("type") != "user" or block.get("type") != "tool_result":
+                continue
+            if block.get("tool_use_id") != latest or block.get("is_error"):
+                continue
+            value = block.get("content", "")
+            if isinstance(value, list):
+                value = "\n".join(item.get("text", "") for item in value if isinstance(item, dict))
+            if not isinstance(value, str):
+                continue
+            match = DIGEST.search(value)
+            if match and value.startswith(f"[TreeJev: {tree} | Final Action: send]"):
+                digest = match.group(1)
+    return observed, digest
 
 
-def runs_tree(block, tree):
-    name = block.get("name") or ""
-    arguments = block.get("input") or {}
-    mcp = name == f"mcp__treejev__treejev_run_{tree}" or (name.endswith("treejev_evaluate") and arguments.get("tree_id") == tree)
-    return block.get("type") == "tool_use" and (mcp or cli_state_file(block, tree) is not None)
+def recordedCheck(payload, tree):
+    session = payload.get("session_id")
+    recordPath = os.environ.get("TREEJEV_TURN_FILE")
 
+    if not recordPath or not session or session != os.environ.get("TREEJEV_SESSION"):
+        return {}
 
-def run_state(block, tree):
-    path = cli_state_file(block, tree)
-    if path is None:
-        return (block.get("input") or {}).get("state") or {}
     try:
-        with open(path, encoding="utf-8") as handle:
-            return json.load(handle)
+        with open(recordPath, encoding="utf-8") as handle:
+            record = json.load(handle)
     except (OSError, ValueError):
         return {}
 
+    if not isinstance(record, dict) or record.get("sessionId") != session:
+        return {}
 
-def checked_file(block, tree):
-    for value in run_state(block, tree).values():
-        if isinstance(value, dict) and isinstance(value.get("file"), str):
-            return value["file"]
-    return None
+    runs = record.get("treeRuns")
+    if isinstance(runs, list):
+        for run in reversed(runs):
+            if isinstance(run, dict) and run.get("via") == "tool" and run.get("treeId") == tree:
+                if run.get("outcome") == "Final Action: send":
+                    return run.get("draftSha256")
+                return None
+    return {}
 
 
 def reply_on_screen(payload, all_blocks):
@@ -92,32 +112,20 @@ def reply_on_screen(payload, all_blocks):
     return "\n".join(block.get("text", "") for block in after if block.get("type") == "text")
 
 
-def words(text):
-    return re.findall(r"[a-z0-9]+", text.lower())
-
-
-def contained(draft, reply):
-    wanted = words(draft)
-    if not wanted:
-        return False
-    matcher = difflib.SequenceMatcher(None, wanted, words(reply), autojunk=False)
-    found = sum(match.size for match in matcher.get_matching_blocks())
-    return found / len(wanted) >= CONTAINED
-
-
 def main():
     tree = sys.argv[1]
     payload = json.loads(sys.stdin.read() or "{}")
-    all_blocks = list(blocks(since_prompt(events(payload.get("transcript_path") or ""))))
-    runs = [block for block in all_blocks if runs_tree(block, tree)]
-    path = checked_file(runs[-1], tree) if runs else None
-    try:
-        with open(path, encoding="utf-8") as handle:
-            draft = handle.read()
-    except (OSError, TypeError):
+    parsed = since_prompt(events(payload.get("transcript_path") or ""))
+    observed, digest = resultDigest(parsed, tree)
+    if not observed:
+        digest = recordedCheck(payload, tree)
+    reply = reply_on_screen(payload, list(blocks(parsed)))
+    normalized = reply.replace("\r\n", "\n").rstrip("\n")
+    actual = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    if normalized.strip() and actual == digest:
+        print("yes")
+    else:
         print("no")
-        return
-    print("yes" if contained(draft, reply_on_screen(payload, all_blocks)) else "no")
 
 
 main()

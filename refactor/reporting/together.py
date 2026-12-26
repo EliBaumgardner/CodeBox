@@ -13,7 +13,7 @@ size it is really written at. Members only read together are not seen."""
 import re
 from itertools import combinations
 
-from ..workspace import read
+from ..workspace import declares, read
 from ..reading.cxx_scan import scan_functions
 from ..reading.cxx_text import line_offsets, mask, match_brace
 from .grouping import (CLASS_HEAD, blank_lines_between, block_statements, body_brace, member_runs,
@@ -114,7 +114,7 @@ def member_sets(files):
     """Every set of members some class writes as one unit and declares across more than one header
     group: each run's members, and what any two runs of one class share, each with every run that
     writes all of it, less the sets a larger one covers in every run they appear in."""
-    declared = declared_members([rel for rel in files if rel.endswith(".h")])
+    declared = declared_members([rel for rel in files if declares(rel)])
     written = {}
     for func in scan_functions(files):
         members = declared.get(func.owner)

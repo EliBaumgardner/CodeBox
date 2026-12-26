@@ -18,8 +18,7 @@ A row for a turn that already has one is refused unless `--refile` replaces the 
 The row is committed to the session-data repository (`ledger.append`, `[session_data]` in `.claude/research.toml`).
 Prompts that are system notifications rather than the owner's words are neither labelled nor used as the
 owner's reaction. A backfilled row with no TreeJev turn is filed under `prompt-<row id>`. `ask` and `check` do nothing
-inside a replay (CODEBOX_REPLAY), whose prompts are not the owner's, and while `[evals] realign = false` is set in
-`.claude/research.local.toml` (`tree-eval realign off`).
+inside a replay (CODEBOX_REPLAY), whose prompts are not the owner's, and when the independent grading setting in [evals] is false.
 """
 
 from __future__ import annotations
@@ -128,12 +127,39 @@ def instruction(record: dict, new_prompt: str) -> str:
         f"Run the turn_label tree (mcp__treejev__treejev_evaluate with tree_id turn_label) with the state its globalState describes, "
         f"then file the label it names: label-turn file {turn} <1|0> --session {session} \"<the evidence, in one or two short sentences>\". "
         f"1 means you succeeded on the first try, 0 means you did not. A 0 also takes --cause, the cause that fits what failed: "
-        f"{', '.join(ledger.CAUSES)}; noise when the owner interrupted the turn or a usage limit or compaction cut it."
+        f"{', '.join(ledger.CAUSES)}; noise when the owner interrupted the turn or a usage limit or compaction cut it. For a known failure mechanism add --finding with its stable key."
     )
 
 
 def switched_off() -> bool:
-    return bool(os.environ.get(ledger.REPLAY_ENV)) or not ledger.settings(ledger.project_root(argparse.Namespace(root=None)))["realign"]
+    if os.environ.get(ledger.REPLAY_ENV):
+        return True
+    root = ledger.project_root(argparse.Namespace(root=None))
+    return not ledger.settings(root)["grading"]
+
+
+def turnEvidence(session, turn, earlier):
+    fallback = {}
+    if earlier:
+        fallback = {k: earlier[k] for k in ("started_at", "exposures") if k in earlier}
+    current = os.environ.get("TREEJEV_TURN_FILE")
+    if not current:
+        return fallback
+    history = Path(current).parent / "history" / f"{turn:06d}.json"
+    for path in (history, Path(current)):
+        try:
+            record = read_record(path)
+        except (OSError, ValueError):
+            continue
+        if record.get("sessionId") != session or record.get("turn") != turn:
+            continue
+        exposures = {"tree:" + run["treeId"] for run in record.get("treeRuns", []) if run.get("treeId") and
+                     run.get("outcome", "").startswith("Final Action: ")}
+        for step, detail in record.get("steps", {}).items():
+            if detail.get("status") in ("completed", "blocked", "failed"):
+                exposures.add("step:" + step)
+        return {"started_at": record.get("startedAt"), "exposures": sorted(exposures)}
+    return fallback
 
 
 def cmd_ask(args) -> int:
@@ -171,7 +197,8 @@ def cmd_file(args) -> int:
         print(f"label-turn: turn {args.turn} has the owner's label {earlier['label']} (row {earlier['id']}); only the owner replaces it", file=sys.stderr)
         return 1
     row = ledger.make_row("turn", SUBJECT, args.label, unit=unit_of(session, args.turn), source=args.source, session=session,
-                          cause=args.cause, note=args.reason, supersedes=earlier["id"] if earlier else None)
+                          cause=args.cause, note=args.reason, finding=args.finding, supersedes=earlier["id"] if earlier else None,
+                          **turnEvidence(session, args.turn, earlier))
     ledger.append(values["ledger"], [row])
     print(row["id"])
     return 0
@@ -266,6 +293,7 @@ def build_parser() -> argparse.ArgumentParser:
     file.add_argument("--session")
     file.add_argument("--source", default="self", choices=["self", "owner"])
     file.add_argument("--cause", default=None, choices=ledger.CAUSES)
+    file.add_argument("--finding")
     file.add_argument("--refile", action="store_true")
     file.add_argument("--root")
     file.set_defaults(handler=cmd_file)
